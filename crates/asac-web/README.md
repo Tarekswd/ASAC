@@ -50,8 +50,16 @@ cargo +stable-x86_64-pc-windows-gnu build --target wasm32-unknown-unknown
 
 On Linux/macOS with a normal toolchain, the plain `cargo build --target wasm32-unknown-unknown` works.
 
+## Real split (done)
+`PirSession` runs the genuine client/server split against the [`asac-pir-httpd`](../asac-pir-httpd) endpoint:
+`new(records, seed)` downloads `/records` once and preprocesses the PIANO hints; `begin(i)` returns the index
+batch to POST to `/answer`; `finish(answer)` recovers the record. Only the index batch leaves the client.
+Verified end to end in a JS engine against the live server (record index 2 recovered correctly). `www/index.html`
+drives the same flow in a browser.
+
 ## Next steps
-1. `wasm-pack build --target web` and confirm the demo page runs the three functions in a browser.
-2. Replace the in-page PIR demo with a real split: the browser builds the query, the transport carries it to
-   `asac-server`, the server answers.
-3. Wire the transport (localhost Tor bridge first).
+1. `wasm-pack build --target web` and confirm `www/index.html` runs the split in a real browser.
+2. Wire the transport: today it is a plain localhost endpoint; next a Tor bridge (browser -> localhost -> Tor
+   -> onion `asac-server`), then the Nym browser SDK or a WebSocket->Tor bridge.
+3. Serve the real crawled index from the endpoint instead of the fixed demo corpus, and move the routes onto
+   the onion service.

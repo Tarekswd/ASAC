@@ -14,19 +14,19 @@
 </head>
 <body>
 <h1>ASAC private-search client &mdash; wasm demo</h1>
-<p class="note"><b>Prototype.</b> This runs the ASAC client logic in your browser. The transport to the
-real onion service is <b>not wired yet</b> &mdash; the PIR box below runs client+server in-page purely to show
-the private-retrieval math works in wasm.</p>
+<p class="note"><b>Prototype.</b> The private retrieval below is the <b>real split</b>: your browser builds the
+query, only an index batch is sent to an <code>asac-pir-httpd</code> server, and the record is recovered here.
+The transport is a plain localhost endpoint for now (the Tor bridge is the next step).</p>
 
 <fieldset>
-  <legend>Private retrieval (PIR)</legend>
-  <p>Records, one per line. The server never learns which one you fetch.</p>
-  <textarea id="recs" rows="4">apple pie recipe
-onion routing explained
-private information retrieval
-tor hidden services</textarea>
-  <p>Fetch index: <input id="idx" type="number" value="2" min="0" style="width:4rem"> <button id="pir">Fetch privately</button></p>
+  <legend>Private retrieval (real split: browser &harr; asac-pir-httpd)</legend>
+  <p>Run <code>cargo run -p asac-pir-httpd -- 8099</code> first, then:</p>
+  <p>Endpoint: <input id="ep" value="http://127.0.0.1:8099" style="width:16rem">
+     <button id="conn">Connect &amp; preprocess</button> <span id="connOut"></span></p>
+  <p>Fetch index (0&ndash;15): <input id="idx" type="number" value="2" min="0" max="15" style="width:4rem">
+     <button id="pir" disabled>Fetch privately</button></p>
   <div class="out" id="pirOut"></div>
+  <p class="note">Only the index batch leaves your browser; the server never learns which record you fetch.</p>
 </fieldset>
 
 <fieldset>
@@ -48,14 +48,36 @@ metadata</textarea>
 </fieldset>
 
 <script type="module">
-  import init, { pir_fetch, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
-  const seed = () => crypto.getRandomValues(new Uint32Array(1))[0];      // real entropy from the browser
+  import init, { PirSession, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
+  const seed = () => crypto.getRandomValues(new Uint32Array(1))[0];   // real entropy from the browser
   const $ = id => document.getElementById(id);
+  const ep = () => $("ep").value.replace(/\/+$/, "");
   await init();
-  $("pir").onclick = () =>
-    $("pirOut").textContent = pir_fetch($("recs").value, ($("idx").value|0), seed()) || "(out of range / budget exhausted)";
+  let sess = null;
+
+  $("conn").onclick = async () => {
+    $("connOut").textContent = "connecting...";
+    try {
+      const recs = new Uint8Array(await (await fetch(ep() + "/records")).arrayBuffer());
+      sess = new PirSession(recs, seed());        // downloads the record set once, preprocesses PIANO hints
+      $("connOut").textContent = "connected (hints preprocessed)";
+      $("pir").disabled = false;
+    } catch (e) { $("connOut").textContent = "error: " + (e.message || e); }
+  };
+
+  $("pir").onclick = async () => {
+    if (!sess) return;
+    try {
+      const idxWire = sess.begin($("idx").value | 0);         // index batch to send (the only thing that leaves)
+      const r = await fetch(ep() + "/answer", { method: "POST", body: idxWire });
+      if (!r.ok) { $("pirOut").textContent = "server " + r.status; return; }
+      const ans = new Uint8Array(await r.arrayBuffer());
+      $("pirOut").textContent = sess.finish(ans) || "(empty)";  // recover the record locally
+    } catch (e) { $("pirOut").textContent = "error: " + (e.message || e); }
+  };
+
   $("decoy").onclick = () =>
-    $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value|0)) || "(no terms)";
+    $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value | 0)) || "(no terms)";
   $("delay").onclick = () =>
     $("delayOut").textContent = cover_delay_secs(parseFloat($("rate").value), seed()).toFixed(3) + " s";
 </script>
