@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASAC web client (demo)</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Arial,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;line-height:1.5}
+  h1{font-size:1.4rem} fieldset{margin:1rem 0;border:1px solid #ccc;border-radius:8px}
+  textarea,input{font:inherit} textarea{width:100%} button{font:inherit;padding:.3rem .8rem}
+  .out{font-family:Consolas,monospace;background:#f3f3f3;padding:.4rem .6rem;border-radius:6px;min-height:1.4em;white-space:pre-wrap}
+  .note{background:#fff7e6;border-left:3px solid #e0a800;padding:.5rem .8rem;font-size:.9rem}
+</style>
+</head>
+<body>
+<h1>ASAC private-search client &mdash; wasm demo</h1>
+<p class="note"><b>Prototype.</b> This runs the ASAC client logic in your browser. The transport to the
+real onion service is <b>not wired yet</b> &mdash; the PIR box below runs client+server in-page purely to show
+the private-retrieval math works in wasm.</p>
+
+<fieldset>
+  <legend>Private retrieval (PIR)</legend>
+  <p>Records, one per line. The server never learns which one you fetch.</p>
+  <textarea id="recs" rows="4">apple pie recipe
+onion routing explained
+private information retrieval
+tor hidden services</textarea>
+  <p>Fetch index: <input id="idx" type="number" value="2" min="0" style="width:4rem"> <button id="pir">Fetch privately</button></p>
+  <div class="out" id="pirOut"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Decoy query (cover)</legend>
+  <p>Vetted terms, one per line:</p>
+  <textarea id="terms" rows="3">privacy
+search
+onion
+anonymity
+metadata</textarea>
+  <p>Max words: <input id="mw" type="number" value="3" min="1" style="width:4rem"> <button id="decoy">Generate decoy</button></p>
+  <div class="out" id="decoyOut"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Cover-traffic delay</legend>
+  <p>Poisson rate (msgs/sec): <input id="rate" type="number" value="2" step="0.1" min="0.1" style="width:5rem"> <button id="delay">Next delay</button></p>
+  <div class="out" id="delayOut"></div>
+</fieldset>
+
+<script type="module">
+  import init, { pir_fetch, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
+  const seed = () => crypto.getRandomValues(new Uint32Array(1))[0];      // real entropy from the browser
+  const $ = id => document.getElementById(id);
+  await init();
+  $("pir").onclick = () =>
+    $("pirOut").textContent = pir_fetch($("recs").value, ($("idx").value|0), seed()) || "(out of range / budget exhausted)";
+  $("decoy").onclick = () =>
+    $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value|0)) || "(no terms)";
+  $("delay").onclick = () =>
+    $("delayOut").textContent = cover_delay_secs(parseFloat($("rate").value), seed()).toFixed(3) + " s";
+</script>
+</body>
+</html>

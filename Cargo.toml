@@ -26,7 +26,7 @@ members = [
 # blake3 >=1.7,<1.8.4, which conflicts with asac-pir's pinned `blake3 = "=1.8.7"`. A shared workspace lockfile
 # can't satisfy both, so the Nym crate resolves its own lockfile. Build it with:
 #   cargo build --manifest-path crates/asac-mix-nym/Cargo.toml
-exclude = ["crates/asac-mix-nym"]
+exclude = ["crates/asac-mix-nym", "crates/asac-web"]
 
 [workspace.package]
 edition = "2021"

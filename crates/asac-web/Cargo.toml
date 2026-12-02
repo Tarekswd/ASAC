@@ -1,0 +1,22 @@
+# WASM client for ASAC private search. Standalone crate (own [workspace]/lockfile), excluded from the main
+# workspace and its stable/1.92 CI, because it targets wasm32 and pulls wasm-bindgen. Same pattern as
+# asac-mix-nym. Build with the gnu host toolchain (this repo's README notes the MSVC-linker caveat on Windows):
+#   cargo build --target wasm32-unknown-unknown
+#   wasm-pack build --target web      # to emit the JS glue in pkg/ for www/index.html
+[package]
+name = "asac-web"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Browser (wasm32) client for ASAC: PIR query path + Loopix cover-traffic scheduler + decoy queries. The index (tantivy) stays server-side; transport is not here yet."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+asac-pir = { path = "../asac-pir" }
+asac-mix = { path = "../asac-mix" }
+asac-decoy = { path = "../asac-decoy" }
+
+[workspace]
