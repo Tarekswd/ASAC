@@ -1,0 +1,14 @@
+[package]
+name = "asac-tor-bridge"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Localhost<->Tor bridge for the wasm client: a browser cannot open Tor circuits, so this relays plain HTTP on 127.0.0.1 through a Tor SOCKS5 proxy to the onion asac-server (the PIR /records and /answer routes). std only; run `tor` (or Tor Browser) for the SOCKS proxy."
+
+[dependencies]
+
+[lints]
+workspace = true
