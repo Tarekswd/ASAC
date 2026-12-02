@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>asac-web selftest</title></head>
+<body><pre id="r">PENDING</pre>
+<script type="module">
+import init, { pir_fetch, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
+try {
+  await init();
+  const recs = "apple\nbanana\ncherry\ndate";
+  const result = {
+    pir: pir_fetch(recs, 2, 12345),             // expect "cherry"
+    decoy: decoy_query("privacy\nsearch\nonion", 7, 3),
+    delay: cover_delay_secs(2.0, 99),
+  };
+  document.getElementById("r").textContent = "RESULT " + JSON.stringify(result);
+} catch (e) {
+  document.getElementById("r").textContent = "ERROR " + (e && e.message ? e.message : e);
+}
+</script></body></html>

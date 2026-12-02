@@ -12,7 +12,9 @@ the browser (`crypto.getRandomValues`) and timing from `setTimeout`, so this cra
 timers of its own.
 
 **Status:** the three bindings (`pir_fetch`, `decoy_query`, `cover_delay_secs`) compile to
-`wasm32-unknown-unknown` and are verified building. The browser<->onion-service **transport is not wired
+`wasm32-unknown-unknown` and are **runtime-verified** executing in a JS engine (via a `--target nodejs`
+build: `pir_fetch` privately returns the requested record, decoy and cover-delay return correctly;
+see `www/selftest.html` for the same check in a browser). The browser<->onion-service **transport is not wired
 yet** - that is the open problem (start with a localhost bridge to Tor; Nym browser SDK or a WebSocket->Tor
 bridge later). The PIR demo in `www/index.html` runs client+server in-page to show the math works in wasm.
 
