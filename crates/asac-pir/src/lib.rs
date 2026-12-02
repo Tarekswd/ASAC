@@ -12,6 +12,7 @@
 pub mod sharded;
 pub mod single_server;
 pub mod two_server;
+pub mod wire;
 
 /// A small key -> value database to be served under PIR. Keys are searchable terms/ids; values are the
 /// serialized result records.

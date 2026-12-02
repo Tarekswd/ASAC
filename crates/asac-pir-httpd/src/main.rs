@@ -2,60 +2,22 @@
 //!
 //! Two routes, plain HTTP on 127.0.0.1 (no Tor - the real deployment serves these over the onion service;
 //! this binary proves the browser<->server split locally):
-//!   GET  /records  -> the padded record set, so the client can `preprocess` its PIANO hints once.
+//!   GET  /records  -> the record set, so the client can `preprocess` its PIANO hints once.
 //!   POST /answer    -> body is an index batch; returns XOR over those records (`Server::answer`).
 //!
-//! The index batch is UNTRUSTED: `Server::answer` indexes rows directly and would panic out of range, so every
-//! index is bounds-checked (< n) and the batch size is capped before answering. Body size is capped too.
-//!
-//! Wire format (little-endian u32): records = [n][ (len)(bytes) * n ]; indices = [k][ idx * k ]; answer = raw.
+//! The index batch is UNTRUSTED and validated by `asac_pir::wire::decode_indices` (bounds + size) before
+//! `Server::answer`, which would otherwise panic out of range. Wire format: see `asac_pir::wire`.
 //!
 //! shortcut: fixed demo corpus and a minimal HTTP/1.1 reader that assumes well-formed requests from our own
-//! client; replace the corpus with the real index and move these routes into the onion server for deployment.
+//! client; the real deployment is asac-server's /pir/* routes over the onion service.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use asac_pir::single_server::{Server, SingleServerDb};
+use asac_pir::wire;
 
 const MAX_BODY: usize = 1 << 20; // 1 MiB cap on a POST body (untrusted)
-const MAX_INDICES: usize = 1 << 16; // cap on indices per query (a real query sends ~sqrt(n))
-
-/// Encode records as [n:u32][ (len:u32)(bytes) * n ], little-endian.
-fn encode_records(records: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
-    for r in records {
-        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
-        out.extend_from_slice(r);
-    }
-    out
-}
-
-/// Decode an index batch [k:u32][ idx:u32 * k ] and validate it against a database of `n` records.
-/// Rejects a truncated buffer, an empty or over-cap batch, and any index >= n (which would panic the server).
-fn decode_indices(body: &[u8], n: usize) -> Result<Vec<usize>, &'static str> {
-    if body.len() < 4 {
-        return Err("short");
-    }
-    let k = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-    if k == 0 || k > MAX_INDICES {
-        return Err("count");
-    }
-    if body.len() != 4 + k * 4 {
-        return Err("length");
-    }
-    let mut idx = Vec::with_capacity(k);
-    for c in 0..k {
-        let p = 4 + c * 4;
-        let v = u32::from_le_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]) as usize;
-        if v >= n {
-            return Err("range"); // would index out of bounds in Server::answer
-        }
-        idx.push(v);
-    }
-    Ok(idx)
-}
 
 /// Parse the request line + Content-Length from a raw HTTP head. Returns (method, path, content_length).
 fn parse_head(head: &str) -> Option<(String, String, usize)> {
@@ -127,8 +89,8 @@ fn serve(stream: &mut TcpStream, records: &[Vec<u8>], db: &SingleServerDb) {
     };
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => respond(stream, "204 No Content", b""),
-        ("GET", "/records") => respond(stream, "200 OK", &encode_records(records)),
-        ("POST", "/answer") => match decode_indices(&body, records.len()) {
+        ("GET", "/records") => respond(stream, "200 OK", &wire::encode_records(records)),
+        ("POST", "/answer") => match wire::decode_indices(&body, records.len()) {
             Ok(indices) => respond(stream, "200 OK", &Server::new(db).answer(&indices)),
             Err(why) => respond(stream, "400 Bad Request", why.as_bytes()),
         },
@@ -174,26 +136,8 @@ mod tests {
         assert_eq!(parse_head(h), Some(("POST".into(), "/answer".into(), 12)));
     }
 
-    #[test]
-    fn decode_indices_validates() {
-        let n = 16;
-        // valid: k=2, indices 3 and 9
-        let mut b = 2u32.to_le_bytes().to_vec();
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&9u32.to_le_bytes());
-        assert_eq!(decode_indices(&b, n), Ok(vec![3, 9]));
-        // out of range (16 >= n)
-        let mut bad = 1u32.to_le_bytes().to_vec();
-        bad.extend_from_slice(&16u32.to_le_bytes());
-        assert_eq!(decode_indices(&bad, n), Err("range"));
-        // truncated / wrong length
-        assert_eq!(decode_indices(&2u32.to_le_bytes(), n), Err("length"));
-        // empty batch
-        assert_eq!(decode_indices(&0u32.to_le_bytes(), n), Err("count"));
-    }
-
     // End to end through the real PIR split: records from the server, hints preprocessed, a query answered by
-    // the same answer() the /answer route calls, recovered correctly.
+    // the same answer() the /answer route calls (indices validated by wire::decode_indices), recovered.
     #[test]
     fn split_roundtrip_against_server_answer() {
         let records = demo_records();
@@ -203,15 +147,8 @@ mod tests {
         let server = Server::new(&db);
         let want = 2usize;
         let pending = query_begin(&mut state, want).expect("budget");
-        // the index batch is what the client would POST to /answer; validate + answer exactly as the route does
-        let encoded = {
-            let mut b = (pending.indices().len() as u32).to_le_bytes().to_vec();
-            for &i in pending.indices() {
-                b.extend_from_slice(&(i as u32).to_le_bytes());
-            }
-            b
-        };
-        let indices = decode_indices(&encoded, records.len()).expect("valid batch");
+        let encoded = wire::encode_indices(pending.indices()); // what the client POSTs to /answer
+        let indices = wire::decode_indices(&encoded, records.len()).expect("valid batch");
         let y = server.answer(&indices);
         let got = query_finish(&mut state, pending, &y);
         let mut expect = records[want].clone();

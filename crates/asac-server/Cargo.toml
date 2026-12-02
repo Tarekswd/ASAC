@@ -18,6 +18,7 @@ pow = ["arti-client/hs-pow-full"]
 asac-crawler = { path = "../asac-crawler" }
 asac-fetch = { path = "../asac-fetch" }
 asac-index = { path = "../asac-index" }
+asac-pir = { path = "../asac-pir" }
 asac-site = { path = "../asac-site" }
 asac-rank = { path = "../asac-rank" }
 # onion-service-service enables TorClient::launch_onion_service (off by default); rest mirrors potato/asac-fetch.

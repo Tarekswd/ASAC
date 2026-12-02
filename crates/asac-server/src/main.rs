@@ -26,6 +26,8 @@ use arti_client::{TorClient, TorClientConfig};
 use asac_crawler::{crawl, CrawlConfig};
 use asac_fetch::TorFetcher;
 use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend};
+use asac_pir::single_server::{Server, SingleServerDb};
+use asac_pir::wire;
 use asac_rank::Authority;
 use asac_site::handle;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -92,6 +94,11 @@ fn main() -> Result<()> {
     // Link-graph authority over the crawl, for ranking v2. Shared + swappable so a re-crawl can refresh it.
     let authority: SharedAuthority = Arc::new(RwLock::new(Arc::new(authority_from(&docs))));
 
+    // PIR corpus for the private-query routes (/records, /answer), built once from the startup crawl.
+    // shortcut: a re-crawl does not refresh this corpus yet; rebuild it when wiring to the live re-crawl.
+    let pir_records = Arc::new(pir_records_from_docs(&docs));
+    let pir_db = Arc::new(SingleServerDb::from_records(pir_records.as_slice()));
+
     // A read handle for serving; cloned before the index (writer) moves to the re-crawl thread (if any).
     let reader = Arc::new(index.reader());
 
@@ -108,7 +115,7 @@ fn main() -> Result<()> {
 
     // Phase 2 (async): serve as an onion service.
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(serve(reader, authority, &nickname))
+    rt.block_on(serve(reader, authority, pir_records, pir_db, &nickname))
 }
 
 /// A link-authority table shared across request tasks and swappable by the re-crawl thread.
@@ -173,7 +180,13 @@ fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, a
     });
 }
 
-async fn serve(reader: Arc<AsacReader>, authority: SharedAuthority, nickname: &str) -> Result<()> {
+async fn serve(
+    reader: Arc<AsacReader>,
+    authority: SharedAuthority,
+    pir_records: Arc<Vec<Vec<u8>>>,
+    pir_db: Arc<SingleServerDb>,
+    nickname: &str,
+) -> Result<()> {
     eprintln!("bootstrapping Tor to serve...");
     let client = TorClient::create_bootstrapped(TorClientConfig::default()).await?;
 
@@ -210,6 +223,8 @@ async fn serve(reader: Arc<AsacReader>, authority: SharedAuthority, nickname: &s
                     continue;
                 };
                 let reader = reader.clone();
+                let pir_records = pir_records.clone();
+                let pir_db = pir_db.clone();
                 // Snapshot the current authority table for this request (a re-crawl may later swap it).
                 let authority = authority.read().map(|a| a.clone()).unwrap_or_else(|_| Arc::new(Authority::empty()));
                 tokio::spawn(async move {
@@ -219,7 +234,7 @@ async fn serve(reader: Arc<AsacReader>, authority: SharedAuthority, nickname: &s
                         Err(e) => { eprintln!("accept failed: {e}"); return; }
                     };
                     // Per-request timeout: a stalled client can't tie up a slot indefinitely.
-                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority)).await {
+                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir_records, &pir_db)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => eprintln!("request failed: {e}"),
                         Err(_) => eprintln!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
@@ -236,13 +251,32 @@ async fn serve(reader: Arc<AsacReader>, authority: SharedAuthority, nickname: &s
     Ok(())
 }
 
-/// Read one request off the stream, render its results page, and write the HTTP response.
-async fn serve_one<S>(mut stream: S, reader: &AsacReader, authority: &Authority) -> Result<()>
+/// Read one request off the stream, render its results page (or answer a PIR route), and write the response.
+async fn serve_one<S>(
+    mut stream: S,
+    reader: &AsacReader,
+    authority: &Authority,
+    pir_records: &[Vec<u8>],
+    pir_db: &SingleServerDb,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let head = read_request_head(&mut stream).await?;
     let target = parse_request_target(&head).unwrap_or_else(|| "/".to_string());
+
+    // Private-query routes answer binary and need the request body (the index batch), so branch before the
+    // HTML handler. The deployment plan: these are the onion-served PIR endpoints the wasm client talks to.
+    if matches!(target.as_str(), "/records" | "/answer") {
+        let method = parse_request_method(&head).unwrap_or_default();
+        let body = read_request_body(&mut stream, &head).await?;
+        let (status, out) = pir_response(&method, &target, &body, pir_records, pir_db);
+        stream.write_all(&http_binary(status, &out)).await?;
+        stream.flush().await?;
+        stream.close().await?;
+        return Ok(());
+    }
+
     // Drop the underlying error detail: it could echo the query, and we never log queries (PLAN 4.3 #6).
     let html = handle(reader, &target, MAX_RESULTS, authority).map_err(|_| anyhow!("search failed"))?;
     stream.write_all(http_response(&html).as_bytes()).await?;
@@ -251,6 +285,90 @@ where
                            // still END with a non-DONE reason on the client side regardless, so the fetcher tolerates that (asac-fetch).
     stream.close().await?;
     Ok(())
+}
+
+/// Build the PIR record set from the crawled docs: one record per doc ("title\turl\ttext", byte-capped), the
+/// count padded up to a perfect square (asac-pir requires it) with empty records.
+fn pir_records_from_docs(docs: &[asac_crawler::CrawledDoc]) -> Vec<Vec<u8>> {
+    const MAX_REC: usize = 512; // cap record width to bound the PIR DB size (shortcut: fine for a top-N index)
+    let mut recs: Vec<Vec<u8>> = docs
+        .iter()
+        .map(|d| {
+            let mut b = format!("{}\t{}\t{}", d.title, d.url, d.text).into_bytes();
+            b.truncate(MAX_REC);
+            b
+        })
+        .collect();
+    let n = recs.len().max(4);
+    let s = (n as f64).sqrt().ceil() as usize;
+    recs.resize(s * s, Vec::new()); // pad up to a perfect square >= 4 with empty records
+    recs
+}
+
+/// Answer a PIR route. The index batch is untrusted; `wire::decode_indices` bounds-checks it (< n) and caps
+/// its size before `Server::answer`, which would otherwise panic out of range.
+fn pir_response(
+    method: &str,
+    target: &str,
+    body: &[u8],
+    records: &[Vec<u8>],
+    db: &SingleServerDb,
+) -> (&'static str, Vec<u8>) {
+    match (method, target) {
+        ("OPTIONS", _) => ("204 No Content", Vec::new()),
+        ("GET", "/records") => ("200 OK", wire::encode_records(records)),
+        ("POST", "/answer") => match wire::decode_indices(body, records.len()) {
+            Ok(idx) => ("200 OK", Server::new(db).answer(&idx)),
+            Err(why) => ("400 Bad Request", why.as_bytes().to_vec()),
+        },
+        _ => ("404 Not Found", b"not found".to_vec()),
+    }
+}
+
+/// First token of the request line (the HTTP method).
+fn parse_request_method(head: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(head).lines().next()?.split_whitespace().next().map(str::to_string)
+}
+
+/// `Content-Length` of a request head (0 if absent/unparseable).
+fn content_length_of(head: &[u8]) -> usize {
+    for line in String::from_utf8_lossy(head).lines() {
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            return v.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// Read the request body: the bytes already past the head's CRLFCRLF, then up to `Content-Length` more (capped).
+async fn read_request_body<S: AsyncRead + Unpin>(stream: &mut S, head: &[u8]) -> std::io::Result<Vec<u8>> {
+    const CAP: usize = 1 << 20; // 1 MiB (untrusted)
+    let clen = content_length_of(head).min(CAP);
+    let start = head.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(head.len());
+    let mut body = head.get(start..).unwrap_or(&[]).to_vec();
+    let mut chunk = [0u8; 1024];
+    while body.len() < clen {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(clen);
+    Ok(body)
+}
+
+/// Wrap bytes in an HTTP/1.1 response with an octet-stream type and CORS (so the wasm page can call it).
+fn http_binary(status: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
 }
 
 /// Read until the end of the HTTP request head (`\r\n\r\n`), EOF, or a sanity cap.
@@ -323,6 +441,51 @@ mod tests {
     }
 
     #[test]
+    fn pir_records_padded_to_perfect_square() {
+        let r = pir_records_from_docs(&[]); // no docs -> 4 empty records (smallest perfect square asac-pir allows)
+        let s = (r.len() as f64).sqrt() as usize;
+        assert_eq!(s * s, r.len());
+        assert!(r.len() >= 4);
+    }
+
+    #[test]
+    fn method_and_content_length_parse() {
+        let h = b"POST /answer HTTP/1.1\r\nContent-Length: 8\r\n\r\n";
+        assert_eq!(parse_request_method(h).as_deref(), Some("POST"));
+        assert_eq!(content_length_of(h), 8);
+    }
+
+    #[test]
+    fn pir_response_serves_records_answers_and_rejects() {
+        let records: Vec<Vec<u8>> = vec![b"aaaa".to_vec(), b"bbbb".to_vec(), b"cccc".to_vec(), b"dddd".to_vec()];
+        let db = SingleServerDb::from_records(&records);
+        // GET /records round-trips the record set
+        let (st, body) = pir_response("GET", "/records", &[], &records, &db);
+        assert_eq!(st, "200 OK");
+        assert_eq!(wire::decode_records(&body), Some(records.clone()));
+        // POST /answer returns the XOR of the requested records
+        let batch = wire::encode_indices(&[0, 1]);
+        let (st2, ans) = pir_response("POST", "/answer", &batch, &records, &db);
+        assert_eq!(st2, "200 OK");
+        let expect: Vec<u8> = records[0].iter().zip(&records[1]).map(|(a, b)| a ^ b).collect();
+        assert_eq!(ans, expect);
+        // out-of-range index is rejected before answer() (would otherwise panic)
+        assert_eq!(pir_response("POST", "/answer", &wire::encode_indices(&[99]), &records, &db).0, "400 Bad Request");
+        // unknown route
+        assert_eq!(pir_response("GET", "/answer", &[], &records, &db).0, "404 Not Found");
+    }
+
+    #[test]
+    fn http_binary_has_cors_and_length() {
+        let r = http_binary("200 OK", b"hi");
+        let s = String::from_utf8_lossy(&r);
+        assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(s.contains("Content-Length: 2\r\n"));
+        assert!(s.contains("Access-Control-Allow-Origin: *"));
+        assert!(s.ends_with("hi"));
+    }
+
+    #[test]
     fn nickname_and_config_build_offline() {
         // The one onion-service-config step reachable without a live network.
         let nick = HsNickname::new("asac".to_string()).expect("valid nickname");
@@ -368,7 +531,13 @@ mod tests {
         let idx = AsacIndex::new().expect("index");
         let reader = idx.reader();
         let authority = Authority::empty();
-        let res = timeout(Duration::from_millis(50), serve_one(Stalled, &reader, &authority)).await;
+        let pir_records = pir_records_from_docs(&[]); // unused here (the stalled client never completes a request)
+        let pir_db = SingleServerDb::from_records(&pir_records);
+        let res = timeout(
+            Duration::from_millis(50),
+            serve_one(Stalled, &reader, &authority, &pir_records, &pir_db),
+        )
+        .await;
         assert!(
             res.is_err(),
             "a stalled client must be bounded by the per-request timeout"
