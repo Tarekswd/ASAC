@@ -1,0 +1,15 @@
+[package]
+name = "asac-pir-httpd"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Localhost dev endpoint for the split PIR path (MILESTONES.md M2 / asac-web): serves the record set for client preprocessing and answers index batches via asac_pir::single_server::Server. Plain HTTP, no Tor - the real deployment serves these routes over the onion service; this binary is for proving the browser<->server split locally."
+
+[dependencies]
+asac-pir = { path = "../asac-pir" }
+
+[lints]
+workspace = true
