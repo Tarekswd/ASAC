@@ -1,0 +1,21 @@
+[package]
+name = "asac-pir-client"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Native PIR client over Tor: connects to an ASAC onion service via arti (embedded Tor, no daemon), does the real split - GET /records, preprocess, POST /answer, recover - to exercise the PIR path over live Tor. The browser path uses asac-web + asac-tor-bridge instead; this is the testable native equivalent."
+
+[dependencies]
+asac-pir = { path = "../asac-pir" }
+# Mirrors asac-fetch's arti features (onion-service-client to dial a .onion).
+arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "onion-service-client"] }
+tor-rtcompat = { version = "=0.47.0", features = ["tokio", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+futures = "0.3"
+anyhow = "1"
+
+[lints]
+workspace = true
