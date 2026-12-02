@@ -59,9 +59,10 @@ Ordered roughly by dependency and by how much it unblocks.
 
 ## 4. F6 — external cryptographer review + published artifact
 - **Needs:** an applied cryptographer (PLAN §7 lists this role), then a PETS/PoPETs submission.
-- **Steps:** finish discharging the code-side obligations in [PIR-SECURITY.md](PIR-SECURITY.md) that we *can*
-  do here (O2 fixed-K padding, O6 CSPRNG swap — both decisions + small code); complete the written reduction
-  (O1, O3); engage a reviewer; incorporate findings; submit the measured write-up (Shadow results from item 2
+- **Steps:** complete the written reduction (O1, O3) and discharge PIANO's remaining in-repo obligation (O4);
+  the code-side leakage obligations **O2 (fixed-count fetches) and O6 (ChaCha20 CSPRNG) are already closed in
+  code** (see [PIR-SECURITY.md](PIR-SECURITY.md) §5); engage a reviewer; incorporate findings; submit the
+  measured write-up (Shadow results from item 2
   + the PIR cost numbers already measured). **No public privacy guarantee ships before this.**
 - **Depends on:** PIR-SECURITY.md (drafted), items 2 and the O-obligations.
 - **Clears:** the honesty-bar gate for claiming provable query privacy (FLAGSHIP-DESIGN.md §0/§8).

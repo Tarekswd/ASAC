@@ -32,7 +32,7 @@ made. Honesty rule throughout: no privacy guarantee is claimed until Phase 2's e
 | V1 | Onion server: unbounded request tasks + no timeout (DoS) | **Fixed** (semaphore cap + per-request timeout + test) |
 | V2 | Arti-tree advisories: `rsa` RUSTSEC-2023-0071, `crypto-bigint` RUSTSEC-2026-0387 (timing) | Disclosed + tracked (upstream, no fix); ignored in `.cargo/audit.toml`, re-review each Arti bump |
 | V3 | Unmaintained deps (`bincode`, `paste`) | Tracked (warnings) |
-| V4 | PIR query panics on budget exhaustion (`logical_query` `.expect`) | **Open** — Phase 1 (return a graceful error, don't panic) |
+| V4 | PIR query panics on budget exhaustion (`logical_query` `.expect`) | **Fixed** (`query`/`logical_query` return `Option` on exhaustion; budget-exhaustion test) |
 | E1 | `cargo audit` in CI | **Done** |
 | E2 | Forbid `unsafe` workspace-wide | **Done** |
 | E3 | Safety hash over fetched bytes, not extracted text | **Done**; media hook scaffolded (inert, off by default) |
@@ -86,9 +86,10 @@ made. Honesty rule throughout: no privacy guarantee is claimed until Phase 2's e
 ## Phase 4 — product & reach (optional, post-flagship)
 
 **Goal:** make it usable by real people without weakening privacy.
-- **Browser/WASM client:** ship the PIR client + cover-traffic + UI as `wasm32`, talking to the ASAC server
-  over a wasm-capable transport (Nym's browser SDK, or a WebSocket->Tor bridge). The index/server stay native.
-  Research the Tor-in-browser leg (the open problem).
+- **Browser/WASM client — built.** `asac-web` ships the PIR client (`PirSession`), cover-traffic, and decoy
+  bindings as `wasm32`, doing the real split against the onion server's `/records`+`/answer` routes, with an
+  `asac-tor-bridge` (localhost<->Tor SOCKS5 relay). Remaining: run against live Tor; a wasm-native transport
+  (Nym browser SDK / WebSocket->Tor) is the open research leg.
 - Optional `.potato` petname/alias layer in the client (displays `name.potato`, resolves to the real `.onion`;
   the suffix stays `.onion` on the wire — RFC 7686 is fixed).
 - Usability: result quality, crawl coverage, operator docs.
