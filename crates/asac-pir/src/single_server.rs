@@ -355,9 +355,29 @@ pub fn preprocess_streaming(
     }
 }
 
-/// Privately fetch record `i`: one server round-trip, then refresh the consumed hints. Returns `None` when the
-/// provisioned hint pool is exhausted (raise [`Params`], or re-preprocess) — it never answers non-privately.
-pub fn query(state: &mut ClientState, i: usize, server: &Server) -> Option<Vec<u8>> {
+/// What the client sends the server for one query, plus the client-side secrets to finish it. In a split
+/// (browser) deployment, **only [`PendingQuery::indices`] crosses the network** — `parity`, `r_value`,
+/// `chunk` and `off` are the client's secret recovery state and must never leave it.
+pub struct PendingQuery {
+    indices: Vec<usize>,
+    parity: Vec<u8>,
+    r_value: Vec<u8>,
+    chunk: usize,
+    off: usize,
+}
+
+impl PendingQuery {
+    /// The index batch to hand to [`Server::answer`]: one index per chunk, the real target hidden among them
+    /// (the server sees one index per chunk and cannot tell which record is wanted).
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+}
+
+/// First half of a private fetch: consume the hints selecting record `i` and return the [`PendingQuery`] (the
+/// index batch to send plus the secrets to finish). `None` when the hint pool is exhausted (raise [`Params`],
+/// or re-preprocess). Pair with [`query_finish`]; [`query`] does both at once when the server is local.
+pub fn query_begin(state: &mut ClientState, i: usize) -> Option<PendingQuery> {
     let s = state.sqrt_n;
     let chunk = i / s;
     let off = i % s;
@@ -379,27 +399,39 @@ pub fn query(state: &mut ClientState, i: usize, server: &Server) -> Option<Vec<u
     let r_value = state.replacements[chunk][rpos].value.clone();
     state.replacements[chunk][rpos].consumed = true;
 
-    // 3. Ask the server for the equation with i swapped for the replacement (server sees one index per chunk).
+    // 3. Build the index batch with i swapped for the replacement (server sees one index per chunk).
     let indices: Vec<usize> = (0..s)
         .map(|c| if c == chunk { r_index } else { c * s + offsets[c] })
         .collect();
-    let y_prime = server.answer(&indices);
 
+    Some(PendingQuery {
+        indices,
+        parity,
+        r_value,
+        chunk,
+        off,
+    })
+}
+
+/// Second half of a private fetch: given the server's answer to [`PendingQuery::indices`], recover record `i`
+/// and refresh the consumed hints. `y_prime` must be the server's XOR over exactly those indices.
+pub fn query_finish(state: &mut ClientState, pending: PendingQuery, y_prime: &[u8]) -> Vec<u8> {
     // 4. Recover: X_i = parity XOR y' XOR X_r.
-    let xi: Vec<u8> = parity
+    let xi: Vec<u8> = pending
+        .parity
         .iter()
-        .zip(&y_prime)
-        .zip(&r_value)
+        .zip(y_prime)
+        .zip(&pending.r_value)
         .map(|((&p, &y), &r)| p ^ y ^ r)
         .collect();
 
     // 5. Refresh: turn a backup (hole in this chunk) into a fresh equation that contains i, using the X_i we
     //    just learned. This keeps the pool's size and distribution rather than skewing it.
-    if let Some(bpos) = state.backups[chunk].iter().position(|b| !b.consumed) {
-        let mut new_offsets = state.backups[chunk][bpos].offsets.clone();
-        let base = state.backups[chunk][bpos].parity_without_hole.clone();
-        state.backups[chunk][bpos].consumed = true;
-        new_offsets[chunk] = off;
+    if let Some(bpos) = state.backups[pending.chunk].iter().position(|b| !b.consumed) {
+        let mut new_offsets = state.backups[pending.chunk][bpos].offsets.clone();
+        let base = state.backups[pending.chunk][bpos].parity_without_hole.clone();
+        state.backups[pending.chunk][bpos].consumed = true;
+        new_offsets[pending.chunk] = pending.off;
         let new_parity: Vec<u8> = base.iter().zip(&xi).map(|(&a, &b)| a ^ b).collect();
         state.equations.push(Equation {
             offsets: new_offsets,
@@ -408,7 +440,17 @@ pub fn query(state: &mut ClientState, i: usize, server: &Server) -> Option<Vec<u
         });
     }
 
-    Some(xi)
+    xi
+}
+
+/// Privately fetch record `i`: one server round-trip, then refresh the consumed hints. Returns `None` when the
+/// provisioned hint pool is exhausted (raise [`Params`], or re-preprocess) — it never answers non-privately.
+/// Thin wrapper over [`query_begin`] + [`query_finish`] for a local server; a networked (browser) client runs
+/// the two halves around its own transport.
+pub fn query(state: &mut ClientState, i: usize, server: &Server) -> Option<Vec<u8>> {
+    let pending = query_begin(state, i)?;
+    let y_prime = server.answer(&pending.indices);
+    Some(query_finish(state, pending, &y_prime))
 }
 
 /// Fetch logical record `i` through a shared permutation: translate to its physical slot, then run [`query`].
@@ -447,6 +489,23 @@ mod tests {
         for &i in &[0usize, 1, 5, 10, 15] {
             let got = query(&mut state, i, &server).expect("within budget");
             assert_eq!(got, want(i, got.len()), "record {i}");
+        }
+    }
+
+    // The begin/finish split (used by the networked/browser client) must return the same records as query(),
+    // exposing only the index batch to the "server".
+    #[test]
+    fn split_query_roundtrip_matches_query() {
+        let db = db(16);
+        let s = 4;
+        let mut state = preprocess(&db, Params::for_sqrt_n(s), 0xABCD_1234);
+        let server = Server::new(&db);
+        for &i in &[0usize, 3, 7, 11] {
+            let pending = query_begin(&mut state, i).expect("within budget");
+            assert_eq!(pending.indices().len(), s, "server sees one index per chunk");
+            let y_prime = server.answer(pending.indices()); // the only data that crosses the network
+            let got = query_finish(&mut state, pending, &y_prime);
+            assert_eq!(got, want(i, got.len()), "split record {i}");
         }
     }
 
