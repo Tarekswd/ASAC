@@ -75,6 +75,11 @@ metadata</textarea>
   await init();
   let sess = null;
   let corpus = null;
+  // .potato petname layer (ROADMAP Phase 4): DISPLAY-only. Rewrites known <base32>.onion hosts to their
+  // name.potato label; links/requests keep the real .onion (RFC 7686 is fixed). Map is aliases.json.
+  let aliases = {};
+  fetch("aliases.json").then(r => r.ok ? r.json() : {}).then(a => { aliases = a || {}; }).catch(() => {});
+  const potato = u => { for (const [onion, name] of Object.entries(aliases)) u = u.replaceAll(onion, name); return u; };
 
   $("load").onclick = async () => {
     $("loadOut").textContent = "loading...";
@@ -90,8 +95,9 @@ metadata</textarea>
     if (!lines) { $("results").textContent = "no results"; return; }
     $("results").innerHTML = lines.split("\n").map(r => {
       const [t, u, s] = r.split("\t");
+      // href keeps the real .onion (wire address unchanged); the displayed host shows the .potato petname.
       return `<div class="res"><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`
-           + `<div class="u">${esc(u)}</div><div class="s">${esc(s)}</div></div>`;
+           + `<div class="u">${esc(potato(u))}</div><div class="s">${esc(potato(s))}</div></div>`;
     }).join("");
   };
   $("go").onclick = runSearch;
