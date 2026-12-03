@@ -30,6 +30,8 @@ safelog = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }
 futures = "0.3"
 anyhow = "1"
+# Surfaces arti's own bootstrap/log events (otherwise swallowed), so a stalled Tor bootstrap prints a reason.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true

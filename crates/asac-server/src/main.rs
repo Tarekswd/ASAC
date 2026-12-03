@@ -55,6 +55,16 @@ const MAX_CONCURRENT_REQUESTS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() -> Result<()> {
+    // Print arti's own log/bootstrap events (silent by default). RUST_LOG overrides; default to info so a
+    // stalled Tor bootstrap shows a reason (e.g. unreachable directory) instead of hanging quietly.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         let prog = args.first().map(String::as_str).unwrap_or("asac-server");
