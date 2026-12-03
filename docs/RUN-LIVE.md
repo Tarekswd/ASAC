@@ -70,10 +70,31 @@ cryptographer review remain separate, open gates.
 - Can't scroll the Codespaces terminal: pipe to a file with `| tee server.log` and `grep` it.
 - `RUST_LOG=info` (the asac-server default) prints arti's bootstrap progress; `RUST_LOG=debug` for more.
 
-## Browser variant (needs a running Tor SOCKS daemon)
-With `tor` (or Tor Browser) providing a SOCKS proxy on 127.0.0.1:9050/9150:
+## Browser variant — private term search over Tor (verified 2026-12-03)
+
+The wasm `asac-web` search box reaching the live onion through `asac-tor-bridge` (a localhost<->Tor
+SOCKS5 byte relay). Verified: searching `privacy` returned real EFF + torproject.org result cards, with
+the onion only ever seeing a `GET /records` (the whole corpus), never the query.
+
+Needs a Tor SOCKS proxy on this machine. Tor Browser provides one on `127.0.0.1:9150` (the standalone
+`tor` daemon uses `9050`). Point a browser at the onion first (`http://<base32>.onion/`) to confirm its
+descriptor has published and it is reachable before bridging.
+
 ```sh
-cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9050
-# in crates/asac-web:  wasm-pack build --target web --out-dir www/pkg  &&  serve www/
-# open index.html, set the endpoint to http://127.0.0.1:8098, Connect, then Fetch.
+# 1. build + serve the page (from crates/asac-web)
+wasm-pack build --target web --out-dir www/pkg
+python -m http.server 8000 --bind 127.0.0.1 --directory www    # any static server works
+
+# 2. relay localhost:8098 -> Tor -> onion:80  (9150 = Tor Browser, 9050 = tor daemon)
+cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9150
 ```
+
+Open `http://127.0.0.1:8000`, set the **Private search** endpoint to `http://127.0.0.1:8098`, click
+**Load corpus** (fetches `/records` over Tor — a couple of seconds the first time), then search real terms
+(`tor`, `privacy`, `history`). The index-by-fetch box on the same page uses the identical endpoint and the
+`Connect` / `Fetch privately` buttons for the raw PIR split.
+
+On Windows the bridge is a pure-std TCP relay, so a plain `cargo run` (GNU toolchain) builds it; it needs
+no arti. If the browser shows `ERR_CONNECTION_REFUSED` on `:8098`, the bridge process is not running
+(closed window / firewall block) — re-run it. If `Load corpus` errors, the bridge window prints `bridge:
+<reason>` (e.g. the onion's descriptor is not published yet).
