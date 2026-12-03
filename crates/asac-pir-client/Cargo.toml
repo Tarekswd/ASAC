@@ -16,6 +16,9 @@ tor-rtcompat = { version = "=0.47.0", features = ["tokio", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 futures = "0.3"
 anyhow = "1"
+# rustls 0.23 needs a process-default CryptoProvider installed; this standalone bin doesn't get one via
+# workspace feature-unification (asac-server does), so we install ring's ourselves in main.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true

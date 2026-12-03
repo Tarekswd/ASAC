@@ -15,6 +15,10 @@ use tor_rtcompat::Runtime;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // rustls 0.23 requires a process-default CryptoProvider before any TLS; install ring's so arti's TLS works
+    // (this standalone binary doesn't inherit one via workspace feature-unification).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let mut args = std::env::args().skip(1);
     let onion = args.next().ok_or_else(|| anyhow!("usage: asac-pir-client <onion-host.onion> [index=2] [seed=1]"))?;
     let index: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(2);
