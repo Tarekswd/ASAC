@@ -144,6 +144,53 @@ pub fn cover_delay_secs(rate: f64, seed: u32) -> f64 {
     sched.next_delay()
 }
 
+/// Private term search over the record set. Trivial-PIR model: the browser already downloaded the full (small)
+/// corpus via `/records`, so the search runs entirely in the browser and the server never sees the query.
+/// Records are `"title\turl\ttext"`; returns up to `max_results` lines of `"title\turl\tsnippet"` for records
+/// matching ALL whitespace-separated query terms (case-insensitive). Keyword-PIR is the sublinear-bandwidth
+/// upgrade for corpora too large to download.
+#[wasm_bindgen]
+pub fn search_corpus(records_wire: &[u8], query: &str, max_results: u32) -> String {
+    let Some(records) = decode_records(records_wire) else {
+        return String::new();
+    };
+    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    if terms.is_empty() {
+        return String::new();
+    }
+    let cap = max_results.max(1) as usize;
+    let mut out: Vec<String> = Vec::new();
+    for rec in &records {
+        let s = String::from_utf8_lossy(rec);
+        let s = s.trim_end_matches('\u{0}');
+        if s.is_empty() {
+            continue;
+        }
+        let mut parts = s.splitn(3, '\t');
+        let title = parts.next().unwrap_or("");
+        let url = parts.next().unwrap_or("");
+        let text = parts.next().unwrap_or("");
+        let hay = format!("{title} {text}").to_lowercase();
+        if terms.iter().all(|t| hay.contains(t.as_str())) {
+            let snip: String = text.chars().take(180).collect();
+            out.push(format!("{}\t{}\t{}", oneline(title), oneline(url), oneline(&snip)));
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Collapse tabs/newlines to spaces so each result field stays on the one-line `\t`/`\n` wire the UI splits on.
+fn oneline(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +211,23 @@ mod tests {
     #[test]
     fn indices_wire_shape() {
         assert_eq!(encode_indices(&[3, 9]), vec![2, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0]);
+    }
+
+    #[test]
+    fn search_corpus_matches_all_terms() {
+        let recs = vec![
+            b"Tor History\thttps://tp.org/history\tonion routing began in the 1990s".to_vec(),
+            b"Apple Pie\thttps://food.example/pie\tbutter sugar apples".to_vec(),
+        ];
+        let mut wire = (recs.len() as u32).to_le_bytes().to_vec();
+        for r in &recs {
+            wire.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            wire.extend_from_slice(r);
+        }
+        let res = search_corpus(&wire, "onion routing", 10);
+        assert!(res.contains("Tor History") && res.contains("tp.org/history"), "got: {res}");
+        assert!(!res.contains("Apple Pie"), "non-matching record must be excluded");
+        assert_eq!(search_corpus(&wire, "zzz", 10), ""); // no match
+        assert_eq!(search_corpus(&wire, "", 10), ""); // empty query
     }
 }

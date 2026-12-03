@@ -11,6 +11,11 @@
   textarea,input{font:inherit} textarea{width:100%} button{font:inherit;padding:.3rem .8rem}
   .out{font-family:Consolas,monospace;background:#f3f3f3;padding:.4rem .6rem;border-radius:6px;min-height:1.4em;white-space:pre-wrap}
   .note{background:#fff7e6;border-left:3px solid #e0a800;padding:.5rem .8rem;font-size:.9rem}
+  #results{background:transparent;padding:0;font-family:inherit}
+  .res{margin:.6rem 0;background:#fff;border:1px solid #eee;border-radius:6px;padding:.45rem .7rem}
+  .res a{font-size:1.05rem;text-decoration:none;color:#1a56c4}
+  .res .u{color:#0a7d33;font-size:.8rem;word-break:break-all}
+  .res .s{color:#555;font-size:.9rem;margin-top:.15rem}
 </style>
 </head>
 <body>
@@ -20,7 +25,19 @@ query, only an index batch is sent to an <code>asac-pir-httpd</code> server, and
 The transport is a plain localhost endpoint for now (the Tor bridge is the next step).</p>
 
 <fieldset>
-  <legend>Private retrieval (real split: browser &harr; asac-pir-httpd)</legend>
+  <legend>Private search</legend>
+  <p>Your browser downloads the full record set once, then searches it <b>locally</b> &mdash; the server never
+  sees your query (trivial-PIR; keyword-PIR is the planned sublinear upgrade). Start a server first
+  (<code>asac-pir-httpd</code>, or <code>asac-server</code> over Tor via <code>asac-tor-bridge</code>).</p>
+  <p>Endpoint: <input id="sep" value="http://127.0.0.1:8099" style="width:16rem">
+     <button id="load">Load corpus</button> <span id="loadOut"></span></p>
+  <p><input id="q" placeholder="search terms&hellip;" style="width:22rem" disabled>
+     <button id="go" disabled>Search</button></p>
+  <div id="results" class="out"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Private retrieval by index (the PIR split, step by step)</legend>
   <p>Run <code>cargo run -p asac-pir-httpd -- 8099</code> first, then:</p>
   <p>Endpoint: <input id="ep" value="http://127.0.0.1:8099" style="width:16rem">
      <button id="conn">Connect &amp; preprocess</button> <span id="connOut"></span></p>
@@ -49,12 +66,36 @@ metadata</textarea>
 </fieldset>
 
 <script type="module">
-  import init, { PirSession, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
+  import init, { PirSession, search_corpus, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
   const seed = () => crypto.getRandomValues(new Uint32Array(1))[0];   // real entropy from the browser
   const $ = id => document.getElementById(id);
   const ep = () => $("ep").value.replace(/\/+$/, "");
+  const sep = () => $("sep").value.replace(/\/+$/, "");
+  const esc = s => { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; };
   await init();
   let sess = null;
+  let corpus = null;
+
+  $("load").onclick = async () => {
+    $("loadOut").textContent = "loading...";
+    try {
+      corpus = new Uint8Array(await (await fetch(sep() + "/records")).arrayBuffer());
+      $("loadOut").textContent = "corpus loaded";
+      $("q").disabled = false; $("go").disabled = false;
+    } catch (e) { $("loadOut").textContent = "error: " + (e.message || e); }
+  };
+  const runSearch = () => {
+    if (!corpus) { $("results").textContent = "click Load corpus first"; return; }
+    const lines = search_corpus(corpus, $("q").value, 10);
+    if (!lines) { $("results").textContent = "no results"; return; }
+    $("results").innerHTML = lines.split("\n").map(r => {
+      const [t, u, s] = r.split("\t");
+      return `<div class="res"><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`
+           + `<div class="u">${esc(u)}</div><div class="s">${esc(s)}</div></div>`;
+    }).join("");
+  };
+  $("go").onclick = runSearch;
+  $("q").addEventListener("keydown", e => { if (e.key === "Enter") runSearch(); });
 
   $("conn").onclick = async () => {
     $("connOut").textContent = "connecting...";
