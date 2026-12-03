@@ -1,0 +1,18 @@
+[package]
+name = "asac-board"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Signed-pseudonym post board for ASAC: people publish facts/opinions (e.g. about corruption) as ed25519-signed posts. Posts enter a pre-moderation queue; an operator approves them, after which they are served as plain crawlable HTML so asac-server's crawler indexes them and they become searchable through the private PIR search. A separate service/onion from the search server."
+
+[dependencies]
+ed25519-dalek = "2"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
