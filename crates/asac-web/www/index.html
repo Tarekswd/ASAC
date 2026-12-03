@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ASAC web client (demo)</title>
+<link rel="icon" type="image/svg+xml" href="icon.svg">
 <style>
   body{font-family:system-ui,Segoe UI,Arial,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;line-height:1.5}
   h1{font-size:1.4rem} fieldset{margin:1rem 0;border:1px solid #ccc;border-radius:8px}
@@ -13,7 +14,7 @@
 </style>
 </head>
 <body>
-<h1>ASAC private-search client &mdash; wasm demo</h1>
+<h1><img src="icon.svg" alt="" width="30" height="30" style="vertical-align:-7px;margin-right:9px">ASAC private-search client &mdash; wasm demo</h1>
 <p class="note"><b>Prototype.</b> The private retrieval below is the <b>real split</b>: your browser builds the
 query, only an index batch is sent to an <code>asac-pir-httpd</code> server, and the record is recovered here.
 The transport is a plain localhost endpoint for now (the Tor bridge is the next step).</p>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ASAC">
+  <!-- ASAC: private search on Tor. Magnifier (search) over onion-router rings, dark privacy palette. -->
+  <rect width="64" height="64" rx="13" fill="#0b1020"/>
+  <g fill="none" stroke="#34d399" stroke-width="2.5">
+    <circle cx="27" cy="27" r="13.5"/>
+    <circle cx="27" cy="27" r="8.5"/>
+    <circle cx="27" cy="27" r="3.5"/>
+  </g>
+  <line x1="38" y1="38" x2="50" y2="50" stroke="#60a5fa" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="27" cy="27" r="16.5" fill="none" stroke="#60a5fa" stroke-width="3"/>
+</svg>

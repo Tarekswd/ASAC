@@ -1,0 +1,79 @@
+# Running ASAC's private search over live Tor
+
+**Verified working end to end on 2026-12-03** (GitHub Codespaces): the native client did a full PIR query
+against the ASAC onion service over the real Tor network and recovered a real crawled record, with the server
+only ever seeing the index batch. Observed client output:
+
+```
+got 64 records; preprocessing...
+record[2] = "Tor Project | History	https://www.torproject.org/about/history/	Tor Logo Donate Now About ..."
+```
+
+## Requirements
+- **Linux with real outbound Tor access.** A restricted Wi-Fi/ISP often throttles Tor's directory download
+  (`directory timed out` / `Partial response`) or its onion-service circuits — that stalls bootstrap. A
+  **GitHub Codespace on this repo** is the easiest free box that works; a VPS also works. (Plain HTTPS working
+  does *not* mean Tor will — they use different paths.)
+- **Rust >= 1.92** (Arti 0.47 MSRV) and a C linker (`build-essential`). On Windows the MSVC toolchain here has
+  no `link.exe`, so use the GNU toolchain + mingw linker; on Linux it's a plain `rustup` install.
+- **RAM:** the Arti build is memory-heavy (~4 GB+; Codespaces default is fine).
+
+## Steps (two terminals)
+
+**0. Toolchain + deps (once, on a fresh Linux box / Codespace):**
+```sh
+rustup update stable 2>/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config tmux
+```
+
+**1. Build both binaries:**
+```sh
+cargo build --release -p asac-server -p asac-pir-client
+```
+
+**2. Terminal A — serve the onion, crawling real sites over Tor.** Log to a file so you can read the `.onion`
+(web terminals auto-scroll while it logs):
+```sh
+cargo run --release -p asac-server -- asac \
+  "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/" \
+  "https://www.torproject.org/" \
+  "https://www.eff.org/" 2>&1 | tee server.log
+```
+Then grab the address (first bootstrap is slow; the onion also needs a minute or two to publish its
+descriptor before it is reachable):
+```sh
+grep -a "serving at" server.log     # -> serving at http://<base32>.onion/
+```
+
+**3. Terminal B — run the client against that onion:**
+```sh
+cargo run --release -p asac-pir-client -- <base32>.onion 2
+```
+Expect `got N records; preprocessing...` then `record[2] = "<title>\t<url>\t<text>"`.
+
+## What this proves
+Query-content privacy (PIR) over a live v3 onion service: the client builds the query, **only the index batch
+crosses the wire**, and the record is recovered client-side — the server never learns which record was wanted.
+The record is drawn from the *real* crawled index (not a demo corpus). The metadata/mixnet layer and external
+cryptographer review remain separate, open gates.
+
+## Troubleshooting (all seen while getting this to run)
+- `rustc 1.89 is not supported`: use Rust >= 1.92. Windows: GNU toolchain (`rustup toolchain install
+  stable-x86_64-pc-windows-gnu`) with mingw's linker on PATH; Linux: plain rustup.
+- `bootstrapping Tor...` forever, `directory timed out`, `Partial response`: the network is throttling/cutting
+  Tor's consensus download. Use a Codespace or VPS. Not a code issue; adding bridges does **not** help (Tor
+  isn't blocked, the download is being cut).
+- `Too many preemptive onion service circuits failed` / descriptor upload `Timeout exceeded`: the environment
+  is choking on onion-service circuits; usually transient — arti retries, give it a few minutes.
+- rustls `Could not determine ... CryptoProvider`: fixed — `asac-pir-client` installs ring's default provider.
+- Can't scroll the Codespaces terminal: pipe to a file with `| tee server.log` and `grep` it.
+- `RUST_LOG=info` (the asac-server default) prints arti's bootstrap progress; `RUST_LOG=debug` for more.
+
+## Browser variant (needs a running Tor SOCKS daemon)
+With `tor` (or Tor Browser) providing a SOCKS proxy on 127.0.0.1:9050/9150:
+```sh
+cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9050
+# in crates/asac-web:  wasm-pack build --target web --out-dir www/pkg  &&  serve www/
+# open index.html, set the endpoint to http://127.0.0.1:8098, Connect, then Fetch.
+```

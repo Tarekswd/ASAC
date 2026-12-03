@@ -16,6 +16,10 @@ made. Honesty rule throughout: no privacy guarantee is claimed until Phase 2's e
   v3 onion service; a second arti client fetches `/search` end to end.
 - Flagship mechanisms built + unit-tested: single-server PIANO PIR (with a randomized roundtrip property
   test), PIR-by-keyword, private corpus, Loopix-style cover-traffic scheduler, decoy client.
+- **Private-search PIR path verified over LIVE Tor (2026-12-03):** the `asac-server` v3 onion service served
+  `/records` + `/answer` from the real crawled index, and `asac-pir-client` (native arti client) + the wasm
+  `asac-web` client recovered a real record through the split (GET `/records` -> preprocess -> POST `/answer`
+  -> recover), with the server seeing only the index batch. Reproduce: [RUN-LIVE.md](RUN-LIVE.md).
 - Metadata unobservability **measured** (scheduler/loopback level): over 6 Shadow trials the timing adversary
   is at chance (1/6) and the searcher's send-gap distribution is KS-indistinguishable from cover clients.
 - Nym mixnet transport (`asac-mix-nym`) compiles against the SDK (excluded crate; vendored-dep workarounds).
