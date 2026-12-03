@@ -94,10 +94,9 @@ fn main() -> Result<()> {
     // Link-graph authority over the crawl, for ranking v2. Shared + swappable so a re-crawl can refresh it.
     let authority: SharedAuthority = Arc::new(RwLock::new(Arc::new(authority_from(&docs))));
 
-    // PIR corpus for the private-query routes (/records, /answer), built once from the startup crawl.
-    // shortcut: a re-crawl does not refresh this corpus yet; rebuild it when wiring to the live re-crawl.
-    let pir_records = Arc::new(pir_records_from_docs(&docs));
-    let pir_db = Arc::new(SingleServerDb::from_records(pir_records.as_slice()));
+    // PIR corpus for the private-query routes (/records, /answer). Shared + swappable like `authority`, so a
+    // re-crawl rebuilds it in step with the index.
+    let pir: SharedPir = Arc::new(RwLock::new(Arc::new(PirCorpus::from_docs(&docs))));
 
     // A read handle for serving; cloned before the index (writer) moves to the re-crawl thread (if any).
     let reader = Arc::new(index.reader());
@@ -108,15 +107,32 @@ fn main() -> Result<()> {
     match recrawl_interval(std::env::var("ASAC_RECRAWL_SECS").ok().as_deref()) {
         Some(interval) => {
             eprintln!("scheduled re-crawl every {}s", interval.as_secs());
-            spawn_recrawl(index, args[2..].to_vec(), interval, authority.clone());
+            spawn_recrawl(index, args[2..].to_vec(), interval, authority.clone(), pir.clone());
         }
         None => drop(index),
     }
 
     // Phase 2 (async): serve as an onion service.
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(serve(reader, authority, pir_records, pir_db, &nickname))
+    rt.block_on(serve(reader, authority, pir, &nickname))
 }
+
+/// The PIR corpus (record set + the DB built from it, kept consistent) for the /records and /answer routes.
+struct PirCorpus {
+    records: Vec<Vec<u8>>,
+    db: SingleServerDb,
+}
+
+impl PirCorpus {
+    fn from_docs(docs: &[asac_crawler::CrawledDoc]) -> Self {
+        let records = pir_records_from_docs(docs);
+        let db = SingleServerDb::from_records(&records);
+        Self { records, db }
+    }
+}
+
+/// A PIR corpus shared across request tasks and swappable by the re-crawl thread (mirrors `SharedAuthority`).
+type SharedPir = Arc<RwLock<Arc<PirCorpus>>>;
 
 /// A link-authority table shared across request tasks and swappable by the re-crawl thread.
 type SharedAuthority = Arc<RwLock<Arc<Authority>>>;
@@ -138,7 +154,7 @@ fn recrawl_interval(raw: Option<&str>) -> Option<Duration> {
 /// Re-crawl `seeds` every `interval` on a dedicated thread, upserting into `index` and recomputing `authority`;
 /// serving readers (which share the underlying index) pick up each commit, and request tasks read the new
 /// authority on their next request. Runs the sync `TorFetcher` off the async runtime.
-fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, authority: SharedAuthority) {
+fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, authority: SharedAuthority, pir: SharedPir) {
     thread::spawn(move || {
         let fetcher = match TorFetcher::bootstrap(USER_AGENT) {
             Ok(f) => f,
@@ -175,6 +191,10 @@ fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, a
             if let Ok(mut slot) = authority.write() {
                 *slot = Arc::new(authority_from(&docs));
             }
+            // Rebuild the PIR corpus from this crawl so /records and /answer track the refreshed index.
+            if let Ok(mut slot) = pir.write() {
+                *slot = Arc::new(PirCorpus::from_docs(&docs));
+            }
             eprintln!("re-crawled {} page(s)", docs.len());
         }
     });
@@ -183,8 +203,7 @@ fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, a
 async fn serve(
     reader: Arc<AsacReader>,
     authority: SharedAuthority,
-    pir_records: Arc<Vec<Vec<u8>>>,
-    pir_db: Arc<SingleServerDb>,
+    pir: SharedPir,
     nickname: &str,
 ) -> Result<()> {
     eprintln!("bootstrapping Tor to serve...");
@@ -223,10 +242,9 @@ async fn serve(
                     continue;
                 };
                 let reader = reader.clone();
-                let pir_records = pir_records.clone();
-                let pir_db = pir_db.clone();
-                // Snapshot the current authority table for this request (a re-crawl may later swap it).
+                // Snapshot the current authority + PIR corpus for this request (a re-crawl may later swap them).
                 let authority = authority.read().map(|a| a.clone()).unwrap_or_else(|_| Arc::new(Authority::empty()));
+                let pir = pir.read().map(|p| p.clone()).unwrap_or_else(|_| Arc::new(PirCorpus::from_docs(&[])));
                 tokio::spawn(async move {
                     let _permit = permit; // held for the task's lifetime; frees a slot on drop
                     let stream = match req.accept(Connected::new_empty()).await {
@@ -234,7 +252,7 @@ async fn serve(
                         Err(e) => { eprintln!("accept failed: {e}"); return; }
                     };
                     // Per-request timeout: a stalled client can't tie up a slot indefinitely.
-                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir_records, &pir_db)).await {
+                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir.records, &pir.db)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => eprintln!("request failed: {e}"),
                         Err(_) => eprintln!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
@@ -531,11 +549,10 @@ mod tests {
         let idx = AsacIndex::new().expect("index");
         let reader = idx.reader();
         let authority = Authority::empty();
-        let pir_records = pir_records_from_docs(&[]); // unused here (the stalled client never completes a request)
-        let pir_db = SingleServerDb::from_records(&pir_records);
+        let pir = PirCorpus::from_docs(&[]); // unused here (the stalled client never completes a request)
         let res = timeout(
             Duration::from_millis(50),
-            serve_one(Stalled, &reader, &authority, &pir_records, &pir_db),
+            serve_one(Stalled, &reader, &authority, &pir.records, &pir.db),
         )
         .await;
         assert!(
