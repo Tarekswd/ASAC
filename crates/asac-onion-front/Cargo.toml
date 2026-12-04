@@ -8,6 +8,11 @@ rust-version.workspace = true
 publish = false
 description = "Generic v3 onion-service front: launch an onion and reverse-proxy each incoming stream to a local TCP port. Lets a plain localhost service (e.g. asac-board, asac-pir-httpd) be reached over Tor without each gaining an arti dependency. Mirrors asac-server's proven onion-launch."
 
+[features]
+# Equi-X proof-of-work DoS defense (per-client CPU cost on an anonymous onion). Opt-in: arti's hs-pow-full is
+# experimental and pulls the LGPL-3.0 equix crate. Build/run with: cargo run -p asac-onion-front --features pow
+pow = ["arti-client/hs-pow-full"]
+
 [dependencies]
 arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "onion-service-service"] }
 tor-hsservice = "=0.47.0"

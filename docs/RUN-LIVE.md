@@ -127,10 +127,19 @@ board reachable over Tor and searchable:
 
 ```sh
 # expose the local board as an onion (prints the .onion; first bootstrap + descriptor publish take minutes)
-cargo run --release -p asac-onion-front -- board 8077
+cargo run --release -p asac-onion-front -- board 8077 [conns_per_sec=5]
+# optional: proof-of-work DoS defense (per-client CPU cost under load)
+cargo run --release -p asac-onion-front --features pow -- board 8077
 # then add that onion URL as a crawl seed for asac-server so approved posts are indexed:
 cargo run --release -p asac-server -- asac "http://<board-base32>.onion/"
 ```
+
+DoS/abuse limits on `asac-onion-front`: a **global** accept-rate ceiling (token bucket, `conns_per_sec`,
+default 5), a 64-connection concurrency cap, and a per-connection timeout. There is **no per-client** rate
+limit: a Tor onion exposes no stable client identity (the anonymity guarantee), so per-IP limiting is not
+possible. Per-client *cost* is the `--features pow` proof-of-work; restricting *who* may connect is onion
+client-auth (for a private service, not a public board). The board's own gates — signature check, content
+filter, moderation queue — are the per-post defenses.
 
 Legal/safety: hosting third-party claims (e.g. about corruption) sits behind the Phase 3 gate
 ([ROADMAP.md](ROADMAP.md)) — legal counsel + an abuse/takedown process before any public board. The
