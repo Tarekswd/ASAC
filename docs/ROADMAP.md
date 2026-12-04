@@ -94,8 +94,17 @@ made. Honesty rule throughout: no privacy guarantee is claimed until Phase 2's e
   bindings as `wasm32`, doing the real split against the onion server's `/records`+`/answer` routes, with an
   `asac-tor-bridge` (localhost<->Tor SOCKS5 relay). Remaining: run against live Tor; a wasm-native transport
   (Nym browser SDK / WebSocket->Tor) is the open research leg.
-- Optional `.potato` petname/alias layer in the client (displays `name.potato`, resolves to the real `.onion`;
-  the suffix stays `.onion` on the wire — RFC 7686 is fixed).
+- **`.potato` petname/alias layer — built (display-only).** `asac-web` rewrites known `<base32>.onion` hosts
+  to a `name.potato` label (from `aliases.json`) in result cards; links/requests keep the real `.onion`
+  (RFC 7686 is fixed). Cosmetic client-side map, no protocol change.
+- **`asac-board` — built (signed-pseudonym post board).** People publish facts/opinions as ed25519-signed
+  posts; `POST /submit` verifies the signature (tampered posts rejected) and runs the text through
+  `asac-safety`'s fail-closed `ContentFilter` (keyword/host/hash local layers; the partner media-hash layer is
+  N/A to text), then holds it in a **pre-moderation queue**; an operator approves via CLI, after which the post
+  renders as plain crawlable HTML (`GET /`) and `asac-server` indexes it → searchable via the private search.
+  Identity is the public key (handle is a display label + key fingerprint). `asac-onion-front` serves the
+  board (or any localhost service) over its own v3 onion. **Gate:** Phase 3 (legal counsel + takedown process)
+  still applies before any public board — the queue is a first safety layer, not legal clearance.
 - Usability: result quality, crawl coverage, operator docs.
 
 ## Phase 5 — release engineering & audit

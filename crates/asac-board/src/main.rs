@@ -9,7 +9,8 @@
 //! local CLI only, so approval can't be driven remotely. shortcut: minimal HTTP/1.1 reader that assumes our
 //! own well-formed clients, mirroring asac-pir-httpd.
 
-use asac_board::{new_keypair, render_html, sign, signing_key_from_hex, Post, Store};
+use asac_board::{new_keypair, render_html, screen, sign, signing_key_from_hex, text_filter, Post, Store, TextOnly};
+use asac_safety::{ContentFilter, Verdict};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,14 +64,17 @@ fn main() {
 
 fn serve(port: u16, dir: String) {
     let store = Store::open(&dir).expect("open store");
+    // Second gate before the queue: a text content filter (fail-closed) from <dir>/blocklist.txt if present.
+    let terms = std::fs::read_to_string(format!("{dir}/blocklist.txt")).unwrap_or_default();
+    let filter = text_filter(&terms);
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind 127.0.0.1");
     eprintln!("asac-board on http://127.0.0.1:{port}  (POST /submit, GET /)  store={dir}");
     for stream in listener.incoming().flatten() {
-        handle(stream, &store);
+        handle(stream, &store, &filter);
     }
 }
 
-fn handle(mut stream: TcpStream, store: &Store) {
+fn handle(mut stream: TcpStream, store: &Store, filter: &ContentFilter<TextOnly>) {
     let Some((method, path, body)) = read_request(&mut stream) else { return };
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => respond(&mut stream, "204 No Content", "text/plain", b""),
@@ -79,10 +83,15 @@ fn handle(mut stream: TcpStream, store: &Store) {
             respond(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
         }
         ("POST", "/submit") => match serde_json::from_slice::<Post>(&body) {
-            Ok(post) => match store.submit(&post) {
-                Ok(id) => respond(&mut stream, "200 OK", "text/plain", id.as_bytes()),
-                Err(why) => respond(&mut stream, "400 Bad Request", "text/plain", why.as_bytes()),
-            },
+            Ok(post) => {
+                if let Verdict::Block(why) = screen(filter, &post) {
+                    return respond(&mut stream, "400 Bad Request", "text/plain", format!("rejected: {why}").as_bytes());
+                }
+                match store.submit(&post) {
+                    Ok(id) => respond(&mut stream, "200 OK", "text/plain", id.as_bytes()),
+                    Err(why) => respond(&mut stream, "400 Bad Request", "text/plain", why.as_bytes()),
+                }
+            }
             Err(_) => respond(&mut stream, "400 Bad Request", "text/plain", b"malformed post json"),
         },
         _ => respond(&mut stream, "404 Not Found", "text/plain", b"not found"),

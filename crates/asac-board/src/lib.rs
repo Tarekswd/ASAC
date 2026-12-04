@@ -8,6 +8,7 @@
 //! shortcut: identity is first-come-anonymous (no handle registry); add a handle->key registry if squatting
 //! becomes a problem.
 
+use asac_safety::{ContentFilter, HashMatchBackend, Verdict};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -83,6 +84,27 @@ pub fn new_keypair() -> (String, String) {
 pub fn signing_key_from_hex(hex: &str) -> Option<SigningKey> {
     let b = from_hex(hex)?;
     <[u8; 32]>::try_from(b.as_slice()).ok().map(|s| SigningKey::from_bytes(&s))
+}
+
+/// No partner media-hash backend: the board is text-only, so asac-safety's CSAM/perceptual-hash (media)
+/// layer does not apply (see its scope note). The keyword / host / exact-hash local blocklists still gate
+/// every post. shortcut: no media backend, since posts carry no media; wire one if attachments are added.
+pub struct TextOnly;
+impl HashMatchBackend for TextOnly {
+    fn is_known_illegal(&self, _h: &[u8; 32]) -> bool {
+        false
+    }
+}
+
+/// Build a text-only content filter whose keyword blocklist is the newline-separated `terms` (blanks skipped).
+pub fn text_filter(terms: &str) -> ContentFilter<TextOnly> {
+    terms.lines().map(str::trim).filter(|t| !t.is_empty()).fold(ContentFilter::new(TextOnly), |f, t| f.block_term(t))
+}
+
+/// Second gate before the queue: run a post through the content-safety filter (fail-closed). `Block(reason)`
+/// means refuse; `Allow` means it may be queued for moderation.
+pub fn screen<B: HashMatchBackend>(filter: &ContentFilter<B>, post: &Post) -> Verdict {
+    filter.check("board://post", post.body.as_bytes(), &format!("{}\n{}", post.title, post.body))
 }
 
 /// Append-only file store: a pending queue and a published list, one JSON post per line (JSONL).
@@ -242,6 +264,15 @@ mod tests {
         assert!(!store.approve(&id).unwrap(), "already-approved id moves nothing");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_blocks_listed_term_and_allows_clean() {
+        let f = text_filter("ssn\n\ncredit-card\n");
+        let bad = sign(&kp(), "x", 1, "leak", "here is an SSN dump");
+        assert!(matches!(screen(&f, &bad), Verdict::Block(_)), "listed term must be refused");
+        let ok = sign(&kp(), "x", 2, "report", "ordinary accountability text");
+        assert_eq!(screen(&f, &ok), Verdict::Allow);
     }
 
     #[test]

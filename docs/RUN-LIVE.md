@@ -98,3 +98,40 @@ On Windows the bridge is a pure-std TCP relay, so a plain `cargo run` (GNU toolc
 no arti. If the browser shows `ERR_CONNECTION_REFUSED` on `:8098`, the bridge process is not running
 (closed window / firewall block) — re-run it. If `Load corpus` errors, the bridge window prints `bridge:
 <reason>` (e.g. the onion's descriptor is not published yet).
+
+## Posting board (`asac-board`) — signed pseudonyms + pre-moderation
+
+Let people publish facts/opinions as ed25519-signed posts that, once approved, become searchable through the
+same private search. The board is a plain localhost HTTP service; `asac-onion-front` exposes it over its own
+v3 onion (needs real Tor access — a Codespace/Linux box, like the search server).
+
+```sh
+# make an identity (keep the secret)
+cargo run -p asac-board -- keygen                       # prints: secret <hex>  /  public <hex>
+
+# serve the board; an optional <dir>/blocklist.txt (one term per line) is the content-safety gate
+cargo run -p asac-board -- serve 8077 ./board
+
+# a poster signs and submits
+cargo run -p asac-board -- sign <secret_hex> myhandle "Title" "Body text"   # prints one JSON line
+curl -X POST --data-raw '<that json>' http://127.0.0.1:8077/submit          # -> post id, or "rejected: ..."
+
+# operator moderates (local CLI only; never exposed over HTTP)
+cargo run -p asac-board -- pending ./board              # list the queue
+cargo run -p asac-board -- approve ./board <id>         # publish one post
+```
+
+Approved posts appear at `GET http://127.0.0.1:8077/` as plain HTML. `POST /submit` rejects a post whose
+signature does not verify (tamper-evident) and one whose text hits the blocklist (fail-closed). To make the
+board reachable over Tor and searchable:
+
+```sh
+# expose the local board as an onion (prints the .onion; first bootstrap + descriptor publish take minutes)
+cargo run --release -p asac-onion-front -- board 8077
+# then add that onion URL as a crawl seed for asac-server so approved posts are indexed:
+cargo run --release -p asac-server -- asac "http://<board-base32>.onion/"
+```
+
+Legal/safety: hosting third-party claims (e.g. about corruption) sits behind the Phase 3 gate
+([ROADMAP.md](ROADMAP.md)) — legal counsel + an abuse/takedown process before any public board. The
+signature + pre-moderation queue + blocklist are a first safety layer, not legal clearance.

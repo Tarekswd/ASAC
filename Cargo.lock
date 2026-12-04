@@ -166,6 +166,7 @@ dependencies = [
 name = "asac-board"
 version = "0.0.0"
 dependencies = [
+ "asac-safety",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "serde",
@@ -256,6 +257,21 @@ version = "0.0.0"
 [[package]]
 name = "asac-observe"
 version = "0.0.0"
+
+[[package]]
+name = "asac-onion-front"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "arti-client",
+ "futures",
+ "safelog",
+ "tokio",
+ "tokio-util",
+ "tor-cell",
+ "tor-hsservice",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "asac-pir"
