@@ -12,6 +12,9 @@ description = "Generic v3 onion-service front: launch an onion and reverse-proxy
 # Equi-X proof-of-work DoS defense (per-client CPU cost on an anonymous onion). Opt-in: arti's hs-pow-full is
 # experimental and pulls the LGPL-3.0 equix crate. Build/run with: cargo run -p asac-onion-front --features pow
 pow = ["arti-client/hs-pow-full"]
+# Restricted discovery (onion client authorization): with --auth <dir>, only clients whose public keys are in
+# <dir>/*.auth can find/connect. For a PRIVATE service; a public board does not use it.
+auth = ["arti-client/restricted-discovery", "dep:tor-config-path"]
 
 [dependencies]
 arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "onion-service-service"] }
@@ -23,6 +26,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Only used by the `auth` feature (CfgPath for the client-key directory).
+tor-config-path = { version = "=0.47.0", optional = true }
 
 [lints]
 workspace = true

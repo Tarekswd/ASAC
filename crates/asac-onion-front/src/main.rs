@@ -2,7 +2,10 @@
 //! incoming stream to a local TCP port, so a plain localhost HTTP service can be reached over Tor without
 //! itself depending on arti.
 //!
-//!   asac-onion-front <nickname> <local_port>
+//!   asac-onion-front <nickname> <local_port> [conns_per_sec] [--auth <clientkeys-dir>]
+//!
+//! Optional cargo features: `pow` (proof-of-work DoS defense) and `auth` (`--auth <dir>` restricted
+//! discovery: only clients whose public keys are in <dir>/*.auth may connect — for a private service).
 //!
 //! e.g. run `asac-board serve 8077 ./board`, then `asac-onion-front board 8077` and the board is reachable at
 //! the printed `.onion`. The onion launch mirrors asac-server (same arti features); concurrency is bounded and
@@ -66,25 +69,56 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!(
-            "usage: {} <nickname> <local_port> [conns_per_sec={DEFAULT_CONNS_PER_SEC}]",
-            args.first().map(String::as_str).unwrap_or("asac-onion-front")
-        );
+    // Positional args <nickname> <local_port> [conns_per_sec], plus an optional `--auth <dir>` flag
+    // (restricted discovery: only clients whose public keys are in <dir>/*.auth can connect).
+    let raw: Vec<String> = std::env::args().collect();
+    let prog = raw.first().map(String::as_str).unwrap_or("asac-onion-front").to_string();
+    let mut pos: Vec<String> = Vec::new();
+    let mut auth_dir: Option<String> = None;
+    let mut it = raw.into_iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--auth" {
+            auth_dir = it.next();
+        } else {
+            pos.push(a);
+        }
+    }
+    if pos.len() < 2 {
+        eprintln!("usage: {prog} <nickname> <local_port> [conns_per_sec={DEFAULT_CONNS_PER_SEC}] [--auth <clientkeys-dir>]");
         std::process::exit(2);
     }
-    let port: u16 = args[2].parse().map_err(|_| anyhow::anyhow!("bad port"))?;
-    let conns_per_sec: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_CONNS_PER_SEC);
+    let port: u16 = pos[1].parse().map_err(|_| anyhow::anyhow!("bad port"))?;
+    let conns_per_sec: f64 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_CONNS_PER_SEC);
 
     eprintln!("bootstrapping Tor...");
     let client = TorClient::create_bootstrapped(TorClientConfig::default()).await?;
 
-    let nick = HsNickname::new(args[1].clone()).map_err(|e| anyhow::anyhow!("invalid nickname: {e}"))?;
+    let nick = HsNickname::new(pos[0].clone()).map_err(|e| anyhow::anyhow!("invalid nickname: {e}"))?;
     let mut cfg = OnionServiceConfigBuilder::default();
     cfg.nickname(nick);
     #[cfg(feature = "pow")]
     cfg.enable_pow(true); // per-client proof-of-work cost under load (see the `pow` cargo feature)
+    if let Some(dir) = &auth_dir {
+        #[cfg(feature = "auth")]
+        {
+            use tor_config_path::CfgPath;
+            use tor_hsservice::config::restricted_discovery::DirectoryKeyProviderBuilder;
+            let rd = cfg.restricted_discovery();
+            rd.enabled(true);
+            let mut dkp = DirectoryKeyProviderBuilder::default();
+            // The .auth files hold client PUBLIC keys (not secrets), so trusting the dir's perms is safe here
+            // and avoids fs-mistrust rejecting a group/world-readable key dir.
+            dkp.path(CfgPath::new_literal(std::path::PathBuf::from(dir))).permissions().dangerously_trust_everyone();
+            rd.key_dirs().access().push(dkp);
+            eprintln!("restricted discovery ON: only clients with a key in {dir} can connect");
+        }
+        #[cfg(not(feature = "auth"))]
+        {
+            // Fail loud: never serve a would-be-private board as a public onion because the feature was off.
+            eprintln!("--auth {dir} given but built without the `auth` feature; rebuild with --features auth");
+            std::process::exit(2);
+        }
+    }
     let (service, requests) = client
         .launch_onion_service(cfg.build()?)?
         .ok_or_else(|| anyhow::anyhow!("onion service disabled in configuration"))?;
