@@ -12,7 +12,7 @@ description = "Native PIR client over Tor: connects to an ASAC onion service via
 asac-pir = { path = "../asac-pir" }
 # Mirrors asac-fetch's arti features (onion-service-client to dial a .onion).
 arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "onion-service-client"] }
-tor-rtcompat = { version = "=0.47.0", features = ["tokio", "rustls"] }
+tor-rtcompat = { version = "=0.49.0", features = ["tokio", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 futures = "0.3"
 anyhow = "1"

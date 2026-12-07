@@ -142,7 +142,7 @@ dependencies = [
  "tor-config-path",
  "tor-dircommon",
  "tor-dirmgr",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-guardmgr",
  "tor-hsclient",
  "tor-hscrypto",
@@ -156,7 +156,7 @@ dependencies = [
  "tor-persist",
  "tor-proto",
  "tor-protover",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -229,7 +229,7 @@ dependencies = [
  "flate2",
  "tokio",
  "tokio-rustls",
- "tor-rtcompat",
+ "tor-rtcompat 0.49.0",
  "url",
  "webpki-roots",
 ]
@@ -291,7 +291,7 @@ dependencies = [
  "futures",
  "rustls",
  "tokio",
- "tor-rtcompat",
+ "tor-rtcompat 0.49.0",
 ]
 
 [[package]]
@@ -4786,7 +4786,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tor-basic-utils",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -4831,7 +4831,7 @@ dependencies = [
  "getrandom 0.4.3",
  "safelog",
  "thiserror 2.0.21",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-llcrypto",
  "zeroize",
 ]
@@ -4857,7 +4857,7 @@ dependencies = [
  "tor-basic-utils",
  "tor-bytes",
  "tor-cert",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-linkspec",
  "tor-llcrypto",
@@ -4880,7 +4880,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tor-bytes",
  "tor-checkable",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-llcrypto",
  "web-time-compat",
 ]
@@ -4912,14 +4912,14 @@ dependencies = [
  "tor-basic-utils",
  "tor-cell",
  "tor-config",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-keymgr",
  "tor-linkspec",
  "tor-llcrypto",
  "tor-memquota",
  "tor-netdir",
  "tor-proto",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tor-socksproto",
  "tor-units",
  "tracing",
@@ -4974,7 +4974,7 @@ dependencies = [
  "tor-chanmgr",
  "tor-config",
  "tor-dircommon",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-guardmgr",
  "tor-linkspec",
  "tor-memquota",
@@ -4984,7 +4984,7 @@ dependencies = [
  "tor-proto",
  "tor-protover",
  "tor-relay-selection",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tor-units",
  "tracing",
  "void",
@@ -5021,8 +5021,8 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
  "tor-basic-utils",
- "tor-error",
- "tor-rtcompat",
+ "tor-error 0.47.0",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
 ]
@@ -5037,8 +5037,8 @@ dependencies = [
  "serde",
  "shellexpand",
  "thiserror 2.0.21",
- "tor-error",
- "tor-general-addr",
+ "tor-error 0.47.0",
+ "tor-general-addr 0.47.0",
 ]
 
 [[package]]
@@ -5053,7 +5053,7 @@ dependencies = [
  "imara-diff",
  "static_assertions",
  "thiserror 2.0.21",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-llcrypto",
  "tor-netdoc",
 ]
@@ -5075,13 +5075,13 @@ dependencies = [
  "itertools 0.15.0",
  "thiserror 2.0.21",
  "tor-circmgr",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-linkspec",
  "tor-llcrypto",
  "tor-netdoc",
  "tor-proto",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "web-time-compat",
 ]
@@ -5150,7 +5150,7 @@ dependencies = [
  "tor-consdiff",
  "tor-dirclient",
  "tor-dircommon",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-guardmgr",
  "tor-llcrypto",
  "tor-netdir",
@@ -5158,7 +5158,7 @@ dependencies = [
  "tor-persist",
  "tor-proto",
  "tor-protover",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -5183,10 +5183,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "tor-error"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1caef18eb269eab70a6244cbfc003e92c8a28c4017fa5f7cb17be718787f151c"
+dependencies = [
+ "derive_more",
+ "futures",
+ "paste",
+ "retry-error",
+ "static_assertions",
+ "strum",
+ "thiserror 2.0.21",
+ "tracing",
+ "void",
+ "web-time-compat",
+]
+
+[[package]]
 name = "tor-general-addr"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72965a7044f573bb121467404d423d296592dd3cef87ad7aca4c96cc2b65e75a"
+dependencies = [
+ "derive_more",
+ "thiserror 2.0.21",
+ "void",
+]
+
+[[package]]
+name = "tor-general-addr"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09068bc76af4da4bbf0f17be95693c02253b12ed0aa2b4979bee786a1c7f24b5"
 dependencies = [
  "derive_more",
  "thiserror 2.0.21",
@@ -5223,7 +5252,7 @@ dependencies = [
  "tor-basic-utils",
  "tor-config",
  "tor-dircommon",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-linkspec",
  "tor-llcrypto",
  "tor-netdir",
@@ -5231,7 +5260,7 @@ dependencies = [
  "tor-persist",
  "tor-proto",
  "tor-relay-selection",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tor-units",
  "tracing",
  "web-time-compat",
@@ -5267,7 +5296,7 @@ dependencies = [
  "tor-circmgr",
  "tor-config",
  "tor-dirclient",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-keymgr",
  "tor-linkspec",
@@ -5278,7 +5307,7 @@ dependencies = [
  "tor-persist",
  "tor-proto",
  "tor-protover",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "web-time-compat",
 ]
@@ -5309,7 +5338,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tor-basic-utils",
  "tor-bytes",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-key-forge",
  "tor-llcrypto",
  "tor-memquota",
@@ -5364,7 +5393,7 @@ dependencies = [
  "tor-config",
  "tor-config-path",
  "tor-dirclient",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-keymgr",
  "tor-linkspec",
@@ -5376,7 +5405,7 @@ dependencies = [
  "tor-proto",
  "tor-protover",
  "tor-relay-selection",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -5400,7 +5429,7 @@ dependencies = [
  "tor-bytes",
  "tor-cert",
  "tor-checkable",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-llcrypto",
 ]
 
@@ -5434,7 +5463,7 @@ dependencies = [
  "tor-bytes",
  "tor-config",
  "tor-config-path",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-key-forge",
  "tor-llcrypto",
@@ -5509,7 +5538,7 @@ dependencies = [
  "signature",
  "subtle",
  "thiserror 2.0.21",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-memquota-cost",
  "visibility",
  "x25519-dalek",
@@ -5525,8 +5554,8 @@ dependencies = [
  "futures",
  "humantime",
  "thiserror 2.0.21",
- "tor-error",
- "tor-rtcompat",
+ "tor-error 0.47.0",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "weak-table",
  "web-time-compat",
@@ -5556,10 +5585,10 @@ dependencies = [
  "tor-async-utils",
  "tor-basic-utils",
  "tor-config",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-log-ratelim",
  "tor-memquota-cost",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "void",
 ]
@@ -5597,7 +5626,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tor-basic-utils",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-linkspec",
  "tor-llcrypto",
@@ -5651,7 +5680,7 @@ dependencies = [
  "tor-cell",
  "tor-cert",
  "tor-checkable",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-linkspec",
  "tor-llcrypto",
@@ -5685,7 +5714,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tor-basic-utils",
- "tor-error",
+ "tor-error 0.47.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -5742,14 +5771,14 @@ dependencies = [
  "tor-cert",
  "tor-checkable",
  "tor-config",
- "tor-error",
+ "tor-error 0.47.0",
  "tor-hscrypto",
  "tor-linkspec",
  "tor-llcrypto",
  "tor-log-ratelim",
  "tor-memquota",
  "tor-protover",
- "tor-rtcompat",
+ "tor-rtcompat 0.47.0",
  "tor-rtmock",
  "tor-units",
  "tracing",
@@ -5818,8 +5847,45 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tor-error",
- "tor-general-addr",
+ "tor-error 0.47.0",
+ "tor-general-addr 0.47.0",
+ "tracing",
+ "void",
+ "web-time-compat",
+ "zeroize",
+]
+
+[[package]]
+name = "tor-rtcompat"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ecbaf82921338764c80b302abf5a75671400cc26d1daf3ee91826c653d5b9fc"
+dependencies = [
+ "amplify",
+ "async-trait",
+ "async_executors",
+ "asynchronous-codec",
+ "cfg-if",
+ "coarsetime",
+ "derive_builder_fork_arti",
+ "derive_more",
+ "dyn-clone",
+ "educe",
+ "futures",
+ "futures-rustls",
+ "hex",
+ "libc",
+ "paste",
+ "pin-project",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tor-error 0.49.0",
+ "tor-general-addr 0.49.0",
  "tracing",
  "void",
  "web-time-compat",
@@ -5847,9 +5913,9 @@ dependencies = [
  "slotmap-careful",
  "strum",
  "thiserror 2.0.21",
- "tor-error",
- "tor-general-addr",
- "tor-rtcompat",
+ "tor-error 0.47.0",
+ "tor-general-addr 0.47.0",
+ "tor-rtcompat 0.47.0",
  "tracing",
  "tracing-test",
  "void",
@@ -5869,7 +5935,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tor-bytes",
- "tor-error",
+ "tor-error 0.47.0",
 ]
 
 [[package]]
