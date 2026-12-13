@@ -105,6 +105,24 @@ no arti. If the browser shows `ERR_CONNECTION_REFUSED` on `:8098`, the bridge pr
 (closed window / firewall block) — re-run it. If `Connect` errors, the bridge window prints `bridge:
 <reason>` (e.g. the onion's descriptor is not published yet).
 
+## Live results 2026-12-13
+
+Run on Linux (WSL Ubuntu) against the real Tor network: services use embedded Arti, the client side uses the
+system `tor` daemon (SOCKS 9050), so every request crossed real Tor circuits to a real onion service.
+
+| Test | Result |
+| --- | --- |
+| Board behind `asac-onion-front` | onion reachable in 4 s; signed post accepted (id returned); tampered post -> `invalid signature`; post absent before `approve`, present after |
+| Rate limit (5/s) | burst of 40 parallel GETs -> 22 x 200, 18 shed (front logged 18 x `accept-rate limit (5/s) exceeded`); next GET 200 |
+| `--auth` + `client-key` | `restricted discovery ON`; tor with alice's `.auth_private` -> 200; tor without a key -> SOCKS failure (curl 97) |
+| `--features pow` | built and running; no PoW activity observed at this load (our reading: Arti only raises PoW effort when intro points are under pressure; not verified) |
+| asac-server PIR routes | crawled 50 pages over Tor; `/version`, `/records` (25 860 B), `/kw/records` (311 056 B), `/?q=tor` (10 results) all served over Tor |
+| Native PIR over Tor | `asac-pir-client` indices 2, 17, 40, 63: every result byte-equal to the plain `/records` copy |
+| wasm keyword-PIR client via `asac-tor-bridge` | **not yet run** (needs a SOCKS proxy reachable from the browser's side) |
+
+Found while running: `asac-onion-front` panicked at startup (`Could not automatically determine the
+process-level CryptoProvider`); fixed by installing rustls' ring provider in `main`, as `asac-pir-client` does.
+
 ## Posting board (`asac-board`) — signed pseudonyms + pre-moderation
 
 Let people publish facts/opinions as ed25519-signed posts that, once approved, become searchable through the

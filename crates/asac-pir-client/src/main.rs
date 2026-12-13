@@ -46,6 +46,13 @@ async fn main() -> Result<()> {
     let rec = query_finish(&mut state, pending, &answer);
 
     println!("record[{index}] = {:?}", String::from_utf8_lossy(&rec).trim_end_matches('\u{0}'));
+    // The PIR answer is zero-padded to the table width; it must equal the plain copy from /records.
+    let expected = records.get(index as usize).ok_or_else(|| anyhow!("index {index} out of range"))?;
+    let ok = rec.get(..expected.len()) == Some(expected.as_slice()) && rec[expected.len()..].iter().all(|&b| b == 0);
+    println!("matches the plain /records copy: {ok}");
+    if !ok {
+        return Err(anyhow!("PIR result differs from the downloaded record"));
+    }
     Ok(())
 }
 

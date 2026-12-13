@@ -20,6 +20,9 @@ auth = ["arti-client/restricted-discovery", "dep:tor-config-path"]
 arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "onion-service-service"] }
 tor-hsservice = "=0.47.0"
 tor-cell = "=0.47.0"
+# rustls 0.23 needs a process-default CryptoProvider; built alone this bin gets none and panics at bootstrap
+# (found in the first live run, 2026-12-13). Same fix as asac-pir-client: ring, installed in main.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 safelog = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }

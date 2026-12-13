@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
     let port: u16 = pos[1].parse().map_err(|_| anyhow::anyhow!("bad port"))?;
     let conns_per_sec: f64 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_CONNS_PER_SEC);
 
+    let _ = rustls::crypto::ring::default_provider().install_default();
     eprintln!("bootstrapping Tor...");
     let client = TorClient::create_bootstrapped(TorClientConfig::default()).await?;
 

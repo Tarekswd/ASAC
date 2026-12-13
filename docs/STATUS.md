@@ -50,6 +50,10 @@ still see that *someone* used the service and roughly how often (global counts),
 | PIR round trip over **live Tor** | 2026-12-03, [RUN-LIVE.md](RUN-LIVE.md) |
 | Browser term search over **live Tor** (query "privacy" returned real EFF/Tor pages) | 2026-12-03 run, onion `y6bcied2…4yd.onion` |
 | Live crawl over Tor (http + https), 50 pages | Codespace asac-server log |
+| **Board over live Tor** (2026-12-13): signed post submitted via onion, tampered post rejected, hidden until approved, then public | [RUN-LIVE.md](RUN-LIVE.md#live-results-2026-12-13) |
+| **Onion-front rate limit over Tor**: burst of 40 -> 22 served, 18 shed, service recovers | same |
+| **`--auth` over Tor**: client with `client-key` secret gets 200, client without key cannot reach the service | same |
+| **PIR over Tor, verified**: 4 private fetches from asac-server's onion, each byte-equal to the plain record | same |
 | Measured PIR cost: 64 rec → 0.79 ms … 16384 rec → 484 ms preprocessing, 256 B responses | [FLAGSHIP-DESIGN.md](FLAGSHIP-DESIGN.md) |
 | Cover traffic: Shadow sim, 6 trials, adversary at chance | [ROADMAP.md](ROADMAP.md) |
 | Audit fixes V1, V4, E1–E3 closed; PIR-SECURITY O2 closed in code | [ROADMAP.md](ROADMAP.md), [PIR-SECURITY.md](PIR-SECURITY.md) |
@@ -80,12 +84,17 @@ Ordered by how much it blocks an honest "private" claim:
    10-11 cover; service replied to every packet). Remaining: browsers can't use it (needs Nym's browser SDK
    or a local Nym client); asac-server doesn't run the Nym service; hints are still downloaded over Tor/HTTP;
    the Nym directory API was intermittently unreachable during testing (connects now retry 3x).
-4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
-   The Codespace runbook exists; results not yet collected.
+4. **Live Tor runs — mostly done 2026-12-13** (Linux/WSL, real Tor network; see RUN-LIVE.md). Board, rate limit,
+   `--auth` and PIR over Tor pass. Open: `--features pow` was compiled in and ran, but PoW never visibly engaged
+   (not observable at this load); the wasm keyword-PIR client has not yet run through `asac-tor-bridge` over Tor.
+   Found and fixed on the way: onion-front panicked at startup (no rustls CryptoProvider). On this Windows PC Arti
+   stalls at "fetching a consensus" with high CPU (asac-server too), while the same code bootstraps in seconds in
+   WSL; suspected local security software, not ASAC code.
 5. **`--auth` client keys — done 2026-12-13.** `asac-onion-front client-key <name> <dir> [<onion>]` writes the
    public `.auth` file and prints the client secret (tested against RFC 7748 and Arti's own parser). Caveat from
    Arti: deleting a `.auth` file does not reliably revoke a client; see [RUN-LIVE.md](RUN-LIVE.md).
-6. **Keyword PIR in the web client — done 2026-12-13** (verified locally, not yet over Tor). The page
+6. **Keyword PIR in the web client — done 2026-12-13** (verified locally; its server routes `/version`, `/records`,
+   `/kw/records` answer over live Tor, but the wasm client itself has not yet run through the bridge over Tor). The page
    searches via `/kw/answer` + `/answer` with a constant fetch count, streams the tables into lean hints, and
    caches hints in IndexedDB keyed to `/version`. Remaining limit: setup still downloads each table once per
    corpus version (inherent to PIANO), and small corpora exhaust hints after a few searches (auto-rebuild).
