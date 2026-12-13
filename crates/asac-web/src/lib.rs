@@ -40,7 +40,7 @@ pub struct KeywordSession {
     version: String,
     pending: Option<Pending>,
     terms: Vec<String>,              // this search's real terms (at most TERMS_PER_SEARCH)
-    postings: Vec<Option<Vec<u32>>>, // one per real (non-dummy) term this search
+    postings: Vec<Option<(Vec<u32>, usize)>>, // per real term: (doc ids, true doc count)
     plan: Vec<usize>,                // document indices to fetch this search, real ones first
     real: usize,
 }
@@ -67,6 +67,21 @@ impl KeywordSession {
         let docs = stream_hints(docs_wire, secret[..32].try_into().unwrap())?;
         let kw = stream_hints(kw_wire, secret[32..].try_into().unwrap())?;
         Ok(Self::from_parts(docs, kw, version))
+    }
+
+    /// Rebuild only the document hints (after a `docs hint budget exhausted` error) from a fresh `/records`
+    /// download and 32 NEW random bytes. Cheap: the document table is small; the keyword hints are kept.
+    pub fn refresh_docs(&mut self, docs_wire: &[u8], secret: &[u8]) -> Result<(), String> {
+        self.docs = stream_hints(docs_wire, fresh_key(secret)?)?;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Rebuild only the keyword hints (after a `kw hint budget exhausted` error) from `/kw/records`.
+    pub fn refresh_kw(&mut self, kw_wire: &[u8], secret: &[u8]) -> Result<(), String> {
+        self.kw = stream_hints(kw_wire, fresh_key(secret)?)?;
+        self.pending = None;
+        Ok(())
     }
 
     /// Restore a session saved by [`export_state`](Self::export_state).
@@ -128,7 +143,7 @@ impl KeywordSession {
             }
             None => (rnd as usize % n, None),
         };
-        let p = query_begin(&mut self.kw, bucket).ok_or_else(exhausted)?;
+        let p = query_begin(&mut self.kw, bucket).ok_or_else(|| exhausted("kw"))?;
         let wire = encode_indices(p.indices());
         self.pending = Some(Pending::Kw(p, fp));
         Ok(wire)
@@ -141,23 +156,31 @@ impl KeywordSession {
         };
         let bucket = query_finish(&mut self.kw, p, answer);
         if let Some(fp) = fp {
-            self.postings.push(keyword::find(&bucket, &fp));
+            self.postings.push(keyword::find_with_len(&bucket, &fp));
         }
         Ok(())
     }
 
-    /// Plan this search's document fetches; returns how many (`doc_begin` takes 0..that). Real matches (documents
-    /// in every term's posting list, in the first term's order) come first, padded with random distinct dummies.
+    /// Plan this search's document fetches; returns how many (`doc_begin` takes 0..that). Real matches come first
+    /// (AND of the terms), padded with random distinct dummies. A term whose posting list was cut at
+    /// `MAX_DOCS_PER_TERM` is too common to filter by (its list misses documents), so only complete lists filter;
+    /// candidates come from the first complete list, or the first list if every term is that common.
     pub fn plan_docs(&mut self, rnd: u32) -> u32 {
         let n = self.docs.sqrt_n().pow(2);
         let k = self.fetches() as usize;
-        let mut real: Vec<usize> = match self.postings.split_first() {
-            Some((Some(first), rest)) if !self.terms.is_empty() => first
-                .iter()
-                .filter(|d| rest.iter().all(|p| p.as_ref().is_some_and(|p| p.contains(d))))
-                .map(|&d| d as usize)
-                .filter(|&d| d < n)
-                .collect(),
+        // None if any term is absent from the index: then no document has every term.
+        let found: Option<Vec<&(Vec<u32>, usize)>> = self.postings.iter().map(Option::as_ref).collect();
+        let mut real: Vec<usize> = match found {
+            Some(lists) if !lists.is_empty() && !self.terms.is_empty() => {
+                let complete: Vec<&Vec<u32>> =
+                    lists.iter().filter(|(ids, total)| *total <= ids.len()).map(|(ids, _)| ids).collect();
+                let base = complete.first().copied().unwrap_or(&lists[0].0);
+                base.iter()
+                    .filter(|d| complete.iter().all(|c| c.contains(d)))
+                    .map(|&d| d as usize)
+                    .filter(|&d| d < n)
+                    .collect()
+            }
             _ => Vec::new(),
         };
         real.dedup();
@@ -189,7 +212,7 @@ impl KeywordSession {
             .plan
             .get(j)
             .ok_or_else(|| "call plan_docs first".to_string())?;
-        let p = query_begin(&mut self.docs, i).ok_or_else(exhausted)?;
+        let p = query_begin(&mut self.docs, i).ok_or_else(|| exhausted("docs"))?;
         let wire = encode_indices(p.indices());
         self.pending = Some(Pending::Doc(p, j < self.real));
         Ok(wire)
@@ -231,8 +254,13 @@ impl KeywordSession {
     }
 }
 
-fn exhausted() -> String {
-    "hint budget exhausted; rebuild the session".to_string()
+fn fresh_key(secret: &[u8]) -> Result<[u8; 32], String> {
+    secret.try_into().map_err(|_| "secret must be 32 random bytes".to_string())
+}
+
+/// Names the table so the page re-downloads only that one (`refresh_docs` / `refresh_kw`).
+fn exhausted(table: &str) -> String {
+    format!("{table} hint budget exhausted; call refresh_{table}")
 }
 
 /// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
@@ -350,28 +378,67 @@ mod tests {
 
     // Run one search end to end against in-process servers, through the same wire bytes the page sends.
     fn search(sess: &mut KeywordSession, q: &str, docs: &[Vec<u8>], kw: &[Vec<u8>]) -> (Vec<String>, usize) {
+        try_search(sess, q, docs, kw).unwrap()
+    }
+
+    fn try_search(
+        sess: &mut KeywordSession,
+        q: &str,
+        docs: &[Vec<u8>],
+        kw: &[Vec<u8>],
+    ) -> Result<(Vec<String>, usize), String> {
         let (ddb, kdb) = (
             SingleServerDb::from_records(docs),
             SingleServerDb::from_records(kw),
         );
         let mut sent = 0;
         for slot in 0..sess.start(q) {
-            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31).unwrap(); // page passes crypto randomness
+            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31)?; // page passes crypto randomness
             let ans = Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap());
-            sess.kw_finish(&ans).unwrap();
+            sess.kw_finish(&ans)?;
             sent += 1;
         }
         let mut out = Vec::new();
         for j in 0..sess.plan_docs(3) {
-            let b = sess.doc_begin(j).unwrap();
+            let b = sess.doc_begin(j)?;
             let ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
-            let r = sess.doc_finish(&ans).unwrap();
+            let r = sess.doc_finish(&ans)?;
             if !r.is_empty() {
                 out.push(r);
             }
             sent += 1;
         }
-        (out, sent)
+        Ok((out, sent))
+    }
+
+    #[test]
+    fn exhausted_table_refreshes_alone_and_keeps_the_other() {
+        let mut docs = table(&["Tor\thttps://t\tonion", "Pie\thttps://p\tbutter"]);
+        docs.resize(64, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let (dw, kww) = (encode_records(&docs), encode_records(&kw));
+        let mut sess = KeywordSession::new(&dw, &kww, &[3u8; 64], String::new()).unwrap();
+        let mut refreshed = (0, 0);
+        for round in 0..300 {
+            match try_search(&mut sess, "onion", &docs, &kw) {
+                Ok((hits, _)) => assert_eq!(hits.len(), 1, "round {round}"),
+                Err(e) if e.starts_with("docs hint budget exhausted") => {
+                    let kw_before = sess.kw.to_bytes();
+                    sess.refresh_docs(&dw, &[round as u8; 32]).unwrap();
+                    assert_eq!(sess.kw.to_bytes(), kw_before, "keyword hints untouched");
+                    refreshed.0 += 1;
+                }
+                Err(e) if e.starts_with("kw hint budget exhausted") => {
+                    let docs_before = sess.docs.to_bytes();
+                    sess.refresh_kw(&kww, &[round as u8; 32]).unwrap();
+                    assert_eq!(sess.docs.to_bytes(), docs_before, "document hints untouched");
+                    refreshed.1 += 1;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(refreshed.0 > 0 && refreshed.1 > 0, "both tables ran out and were refreshed: {refreshed:?}");
+        assert!(sess.refresh_docs(&dw, &[4u8; 31]).is_err(), "secret must be 32 bytes");
     }
 
     #[test]
@@ -410,6 +477,23 @@ mod tests {
         let (hits, _) = search(&mut back, "butter", &docs, &kw);
         assert_eq!(hits.len(), 1);
         assert!(KeywordSession::restore(b"junk").is_err());
+    }
+
+    #[test]
+    fn common_term_does_not_hide_a_rare_match() {
+        // "common" is in 40 docs (its list is cut at 16); "rare" only in doc 30, past the cut. Before, the AND used
+        // the cut list and found nothing; now the cut list is not a filter, so doc 30 is found.
+        let mut docs: Vec<Vec<u8>> = (0..40)
+            .map(|i| format!("Doc {i}\thttps://x/{i}\tcommon words{}", if i == 30 { " rare" } else { "" }).into_bytes())
+            .collect();
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[5u8; 64], String::new()).unwrap();
+        let (hits, _) = search(&mut sess, "common rare", &docs, &kw);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].starts_with("Doc 30\t"));
+        let (hits, _) = search(&mut sess, "common", &docs, &kw);
+        assert_eq!(hits.len(), sess.fetches() as usize, "a common term alone still returns its first results");
     }
 
     #[test]

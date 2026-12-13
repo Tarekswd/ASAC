@@ -146,11 +146,20 @@ metadata</textarea>
     $("results").textContent = "searching privately...";
     const t0 = performance.now();
     let lines;
-    try { lines = await privateSearch($("q").value); }
-    catch (e) {
-      if (!String(e.message || e).includes("exhausted")) { $("results").textContent = "error: " + (e.message || e); return; }
-      $("loadOut").textContent = "hint budget used up; " + await connect(true);   // fresh hints, then retry once
-      try { lines = await privateSearch($("q").value); } catch (e2) { $("results").textContent = "error: " + (e2.message || e2); return; }
+    // A used-up table is re-downloaded alone (the small document table, rarely the large keyword one), then the
+    // search is retried; up to 2 refreshes, since both tables can run out in one search.
+    for (let attempt = 0; ; attempt++) {
+      try { lines = await privateSearch($("q").value); break; }
+      catch (e) {
+        const msg = String(e.message || e);
+        const table = msg.startsWith("docs hint") ? "docs" : msg.startsWith("kw hint") ? "kw" : null;
+        if (!table || attempt >= 2) { $("results").textContent = "error: " + msg; return; }
+        const w = await bytes(table === "docs" ? "/records" : "/kw/records");
+        const fresh = crypto.getRandomValues(new Uint8Array(32));
+        if (table === "docs") sess.refresh_docs(w, fresh); else sess.refresh_kw(w, fresh);
+        await saveHints();
+        $("loadOut").textContent = `${table} hints used up; re-downloaded ${(w.length / 1024).toFixed(1)} KB`;
+      }
     }
     const took = ((performance.now() - t0) / 1000).toFixed(2);
     if (!lines.length) { $("results").textContent = `no results (${took} s)`; return; }

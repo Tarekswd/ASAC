@@ -161,7 +161,7 @@ fn main() {
         .unwrap_or(8099);
     let mut recs = demo_records();
     recs.resize(
-        keyword::perfect_square_at_least(recs.len().max(keyword::MIN_BUCKETS)),
+        keyword::perfect_square_at_least(recs.len().max(keyword::MIN_DOC_RECORDS)),
         Vec::new(),
     ); // budget floor
     let docs = Table::new(recs);

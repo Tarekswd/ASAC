@@ -51,8 +51,11 @@ const MAX_RESULTS: usize = 10;
 /// Cap on concurrently-served requests. Past this, incoming streams are shed rather than spawned unboundedly
 /// (a flood of rendezvous requests would otherwise exhaust memory/tasks). PoW (opt-in) is the upstream defence.
 const MAX_CONCURRENT_REQUESTS: usize = 256;
-/// Per-request wall-clock budget. Bounds a slow-loris client that opens a stream and stalls mid-request.
+/// Budget for READING a request (head + body). Bounds a slow-loris client that opens a stream and stalls.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Overall cap per request, including writing the response. Larger: the keyword table is a few MB and takes
+/// 20-35 s over Tor, so a 30 s total budget cut real downloads short (live run 2026-12-13).
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn main() -> Result<()> {
     // Print arti's own log/bootstrap events (silent by default). RUST_LOG overrides; default to info so a
@@ -148,7 +151,19 @@ impl PirCorpus {
     fn from_docs(docs: &[asac_crawler::CrawledDoc]) -> Self {
         let records = pir_records_from_docs(docs);
         let db = SingleServerDb::from_records(&records);
-        let kw = keyword::table_from_records(&records);
+        // Index each page's FULL text at the same slot as its record; the PIR records themselves are capped at 512
+        // bytes, and indexing those made private search miss every word past a page's first ~500 bytes (live run
+        // 2026-12-13).
+        // Postings list slots in DOC (crawl, best-first) order, not slot order: a common term's first results are
+        // then docs 0,1,2... which doc_slot puts in different chunks. In slot order they were docs 0,16,32...,
+        // all in chunk 0, which drained that chunk's hints after ~6 searches (live run 2026-12-13).
+        let sqrt = (records.len() as f64).sqrt() as usize;
+        let full: Vec<Vec<u8>> = docs.iter().map(full_text).collect();
+        let kw = keyword::table_from_docs(
+            full.iter()
+                .enumerate()
+                .map(|(i, t)| (doc_slot(i, sqrt) as u32, t.as_slice())),
+        );
         let kw_db = SingleServerDb::from_records(&kw);
         let version = keyword::corpus_version(&records, &kw);
         Self {
@@ -303,11 +318,12 @@ async fn serve(
                         Ok(s) => s,
                         Err(e) => { eprintln!("accept failed: {e}"); return; }
                     };
-                    // Per-request timeout: a stalled client can't tie up a slot indefinitely.
-                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir)).await {
+                    // Overall cap (reads have their own REQUEST_TIMEOUT inside): a stalled client can't hold a slot
+                    // indefinitely, but a slow Tor download of a large table can finish.
+                    match timeout(RESPONSE_TIMEOUT, serve_one(stream, &reader, &authority, &pir)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => eprintln!("request failed: {e}"),
-                        Err(_) => eprintln!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
+                        Err(_) => eprintln!("request timed out after {}s", RESPONSE_TIMEOUT.as_secs()),
                     }
                 });
             }
@@ -331,14 +347,18 @@ async fn serve_one<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let head = read_request_head(&mut stream).await?;
+    let head = timeout(REQUEST_TIMEOUT, read_request_head(&mut stream))
+        .await
+        .map_err(|_| anyhow!("request read timed out"))??;
     let target = parse_request_target(&head).unwrap_or_else(|| "/".to_string());
 
     // Private-query routes answer binary and need the request body (the index batch), so branch before the
     // HTML handler. The deployment plan: these are the onion-served PIR endpoints the wasm client talks to.
     if PirCorpus::is_route(&target) {
         let method = parse_request_method(&head).unwrap_or_default();
-        let body = read_request_body(&mut stream, &head).await?;
+        let body = timeout(REQUEST_TIMEOUT, read_request_body(&mut stream, &head))
+            .await
+            .map_err(|_| anyhow!("request read timed out"))??;
         let (status, out) = pir.route(&method, &target, &body);
         stream.write_all(&http_binary(status, &out)).await?;
         stream.flush().await?;
@@ -356,25 +376,31 @@ where
     Ok(())
 }
 
-/// Build the PIR record set from the crawled docs: one record per doc ("title\turl\ttext", byte-capped), the
-/// count padded up to a perfect square >= 64 (asac-pir requires a square) with empty records.
+/// Build the PIR record set from the crawled docs: one record per doc ("title\turl\ttext", byte-capped) at slot
+/// [`doc_slot`], in a table of n = a perfect square >= MIN_DOC_RECORDS (asac-pir requires a square; a tiny table
+/// has a tiny PIANO hint budget) whose other slots are empty records.
 fn pir_records_from_docs(docs: &[asac_crawler::CrawledDoc]) -> Vec<Vec<u8>> {
     const MAX_REC: usize = 512; // cap record width to bound the PIR DB size (shortcut: fine for a top-N index)
-    let mut recs: Vec<Vec<u8>> = docs
-        .iter()
-        .map(|d| {
-            let mut b = format!("{}\t{}\t{}", d.title, d.url, d.text).into_bytes();
-            b.truncate(MAX_REC);
-            b
-        })
-        .collect();
-    // Pad with empty records to a perfect square of at least MIN_BUCKETS: a tiny table has a tiny PIANO hint
-    // budget and would force clients to re-download every couple of searches.
-    recs.resize(
-        keyword::perfect_square_at_least(recs.len().max(keyword::MIN_BUCKETS)),
-        Vec::new(),
-    );
+    let n = keyword::perfect_square_at_least(docs.len().max(keyword::MIN_DOC_RECORDS));
+    let sqrt = (n as f64).sqrt() as usize;
+    let mut recs = vec![Vec::new(); n];
+    for (i, d) in docs.iter().enumerate() {
+        let mut b = full_text(d);
+        b.truncate(MAX_REC);
+        recs[doc_slot(i, sqrt)] = b;
+    }
     recs
+}
+
+fn full_text(d: &asac_crawler::CrawledDoc) -> Vec<u8> {
+    format!("{}\t{}\t{}", d.title, d.url, d.text).into_bytes()
+}
+
+/// Record slot of doc `i` in a table of `sqrt`^2 records: docs go one per PIANO chunk in turn (chunk = `i % sqrt`),
+/// so a search's real results draw on many chunks' hint pools. Stored contiguously, the top docs all sat in the
+/// first chunks and drained their pools after 4-5 searches (live run 2026-12-13). Bijective on `0..sqrt^2`.
+fn doc_slot(i: usize, sqrt: usize) -> usize {
+    (i % sqrt) * sqrt + i / sqrt
 }
 
 /// Answer a PIR route. The index batch is untrusted; `wire::decode_indices` bounds-checks it (< n) and caps
@@ -523,10 +549,10 @@ mod tests {
 
     #[test]
     fn pir_records_padded_to_perfect_square() {
-        let r = pir_records_from_docs(&[]); // no docs -> 64 empty records (the MIN_BUCKETS budget floor)
+        let r = pir_records_from_docs(&[]); // no docs -> 256 empty records (the MIN_DOC_RECORDS budget floor)
         let s = (r.len() as f64).sqrt() as usize;
         assert_eq!(s * s, r.len());
-        assert_eq!(r.len(), 64);
+        assert_eq!(r.len(), keyword::MIN_DOC_RECORDS);
     }
 
     #[test]
@@ -578,6 +604,66 @@ mod tests {
         assert_eq!(wire::decode_records(&body), Some(pir.kw.clone()));
         let (st, ans) = pir.route("POST", "/kw/answer", &wire::encode_indices(&[0, 1]));
         assert_eq!((st, ans.len()), ("200 OK", keyword::BUCKET_WIDTH));
+    }
+
+    #[test]
+    fn docs_are_spread_one_per_chunk_and_slots_are_a_bijection() {
+        let mut seen: Vec<usize> = (0..256).map(|i| doc_slot(i, 16)).collect();
+        assert_eq!(
+            &seen[..3],
+            &[0, 16, 32],
+            "consecutive docs land in different chunks"
+        );
+        seen.sort_unstable();
+        assert_eq!(seen, (0..256).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn common_term_results_come_from_different_chunks() {
+        let docs: Vec<asac_crawler::CrawledDoc> = (0..40)
+            .map(|i| asac_crawler::CrawledDoc {
+                url: format!("https://x/{i}"),
+                title: format!("Doc {i}"),
+                text: "common".into(),
+                links: vec![],
+                body: String::new(),
+                media: vec![],
+            })
+            .collect();
+        let pir = PirCorpus::from_docs(&docs);
+        let s = (pir.records.len() as f64).sqrt() as usize;
+        let (b, fp) = keyword::locate("common", pir.kw.len());
+        let ids = keyword::find(&pir.kw[b], &fp).unwrap();
+        assert!(
+            String::from_utf8_lossy(&pir.records[ids[1] as usize]).starts_with("Doc 1\t"),
+            "doc order kept"
+        );
+        let mut chunks: Vec<u32> = ids.iter().map(|&id| id / s as u32).collect();
+        chunks.dedup();
+        assert_eq!(chunks.len(), ids.len(), "every result in its own chunk: {ids:?}");
+    }
+
+    #[test]
+    fn keyword_index_covers_text_past_the_record_cap() {
+        let doc = asac_crawler::CrawledDoc {
+            url: "https://x/".into(),
+            title: "Long page".into(),
+            text: format!("{} zanzibar", "filler ".repeat(200)), // the rare word sits far past 512 bytes
+            links: vec![],
+            body: String::new(),
+            media: vec![],
+        };
+        let pir = PirCorpus::from_docs(&[doc]);
+        assert!(
+            !String::from_utf8_lossy(&pir.records[0]).contains("zanzibar"),
+            "record stays capped"
+        );
+        let (b, fp) = keyword::locate("zanzibar", pir.kw.len());
+        assert_eq!(
+            keyword::find(&pir.kw[b], &fp),
+            Some(vec![0]),
+            "but the index knows doc 0 has it"
+        );
     }
 
     #[test]

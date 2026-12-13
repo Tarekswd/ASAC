@@ -94,11 +94,14 @@ Ordered by how much it blocks an honest "private" claim:
    public `.auth` file and prints the client secret (tested against RFC 7748 and Arti's own parser). Caveat from
    Arti: deleting a `.auth` file does not reliably revoke a client; see [RUN-LIVE.md](RUN-LIVE.md).
 6. **Keyword PIR in the web client — done 2026-12-13** and **verified over live Tor** (wasm client -> asac-tor-bridge ->
-   Tor Browser -> asac-server onion, 2026-12-13). Open: the keyword table is built from the 512-byte PIR records, so
-   private search only matches words in each page's first ~500 bytes (`onion routing`: 0 PIR vs 7 plain results). The page
+   Tor Browser -> asac-server onion, 2026-12-13). Recall fixed the same day: the keyword table indexes each page's full
+   text (`onion routing`: 0 -> 4 PIR results, matching plain search; table 311 KB -> 3.49 MB). Hints now last
+   longer (docs spread across PIANO chunks) and a used-up table is re-downloaded alone (26 KB for documents):
+   20 searches over Tor needed two 26 KB refreshes and no keyword-table re-download. Remaining limits: a
+   posting list keeps 16 ids (cut lists are not used as AND filters), results are in crawl order (no ranking). The page
    searches via `/kw/answer` + `/answer` with a constant fetch count, streams the tables into lean hints, and
    caches hints in IndexedDB keyed to `/version`. Remaining limit: setup still downloads each table once per
-   corpus version (inherent to PIANO), and small corpora exhaust hints after a few searches (auto-rebuild).
+   corpus version (inherent to PIANO).
    Two PIANO leaks were found and fixed on the way: PIR-SECURITY O7 (replacement order) and O8 (32-bit seed).
 7. **Board handle squatting** — handles are not unique; readers must check the key fingerprint.
 8. **Stale docs — done 2026-12-13.** [PRIVACY.md](PRIVACY.md) re-audited against all serving components (board,

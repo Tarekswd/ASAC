@@ -105,9 +105,9 @@ impl PrivateSearch {
 // (term-fingerprint, posting-list) entries, so every response is identical in size regardless of the term or
 // how popular it is -- no popularity side channel.
 //
-// shortcut: fixed bucket capacity ([`MAX_ENTRIES_PER_BUCKET`]) and posting length ([`MAX_DOCS_PER_TERM`]);
-// entries beyond those are dropped at build time. Grow the buckets, or add a padded overflow chain, when a
-// real corpus needs it (FLAGSHIP-DESIGN.md F2/F3). Query-privacy is the empirically-tested mechanism; the
+// No term is dropped: `build_table` grows the table until every bucket fits. shortcut: a posting list keeps at
+// most [`MAX_DOCS_PER_TERM`] doc ids (its true length is stored; see `keyword::find_with_len`); a padded
+// overflow chain would lift that cap (FLAGSHIP-DESIGN.md F2/F3). Query-privacy is the empirically-tested mechanism; the
 // formal argument and external review are the F6 gate.
 
 /// A private keyword index: term -> posting list (doc ids), retrievable without the server learning the term.
