@@ -78,4 +78,26 @@ mod tests {
         let pkt = asac_mix::frame(b"private search", 1024).expect("frame");
         t.send(&pkt).expect("send");
     }
+
+    // Live round trip with no second party: connect an ephemeral client, send one framed packet to its OWN Nym
+    // address, and wait for it to come back through the mixnet (entry gateway -> 3 mix layers -> gateway).
+    // Proves real Sphinx delivery, not just "send queued". Run: `cargo test -- --ignored live_self_roundtrip`.
+    // PASSED against the live Nym network on 2026-12-13 (Windows, GNU toolchain): packet returned, 4.4 s total.
+    #[test]
+    #[ignore = "requires the live Nym network"]
+    fn live_self_roundtrip() {
+        let rt = Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let mut client = MixnetClient::connect_new().await.expect("connect to a Nym gateway");
+            let me = *client.nym_address();
+            let pkt = asac_mix::frame(b"asac self-test", 1024).expect("frame");
+            client.send_message(me, &pkt, IncludedSurbs::none()).await.expect("send");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(120), client.wait_for_messages())
+                .await
+                .expect("packet back within 120 s")
+                .expect("message stream open");
+            assert!(got.iter().any(|m| m.message == pkt), "received something, but not our packet");
+            client.disconnect().await;
+        });
+    }
 }

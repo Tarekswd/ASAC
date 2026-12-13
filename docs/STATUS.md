@@ -73,7 +73,9 @@ Ordered by how much it blocks an honest "private" claim:
 2. **Potato routing layer is designed, not built.** `crates/potato` is a Phase 0 smoke binary
    (bootstrap Tor, fetch one page); `potato-policy` holds only data types; there is no CGO, Conflux,
    Vegas, post-quantum handshake or vanguard code. The README previously overstated this.
-3. **P4 not deployed** — decoys/cover traffic run only in simulation; Nym live transport never run.
+3. **P4 not deployed** — decoys/cover traffic run only in simulation. Nym transport: a live round trip
+   through the real mixnet passed on 2026-12-13 (`asac-mix-nym` `live_self_roundtrip`, 4.4 s); the search
+   service does not yet answer over Nym (no reply path), so ASAC queries do not travel over it yet.
 4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
    The Codespace runbook exists; results not yet collected.
 5. **`--auth` client keys** — generating a client keypair is manual; needs a script.
