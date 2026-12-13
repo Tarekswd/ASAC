@@ -73,6 +73,13 @@ async fn main() -> anyhow::Result<()> {
     // (restricted discovery: only clients whose public keys are in <dir>/*.auth can connect).
     let raw: Vec<String> = std::env::args().collect();
     let prog = raw.first().map(String::as_str).unwrap_or("asac-onion-front").to_string();
+    if raw.get(1).map(String::as_str) == Some("client-key") {
+        let (Some(name), Some(dir)) = (raw.get(2), raw.get(3)) else {
+            eprintln!("usage: {prog} client-key <client-name> <clientkeys-dir> [<service>.onion]");
+            std::process::exit(2);
+        };
+        return client_key(name, dir, raw.get(4).map(String::as_str));
+    }
     let mut pos: Vec<String> = Vec::new();
     let mut auth_dir: Option<String> = None;
     let mut it = raw.into_iter().skip(1);
@@ -158,6 +165,46 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `client-key`: make one restricted-discovery keypair. The PUBLIC half goes to `<dir>/<name>.auth` (what `--auth
+/// <dir>` reads); the SECRET half is printed once for the client and never written to the service's directory.
+fn client_key(name: &str, dir: &str, onion: Option<&str>) -> anyhow::Result<()> {
+    use std::io::Write;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        anyhow::bail!("client name must be letters, digits, '-' or '_'");
+    }
+    let mut sk = [0u8; 32];
+    getrandom::getrandom(&mut sk).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
+    let (public_line, secret_b32) = auth_key_lines(sk);
+    std::fs::create_dir_all(dir)?;
+    let path = std::path::Path::new(dir).join(format!("{name}.auth"));
+    // create_new: never overwrite an existing client's key (that would silently lock them out).
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    writeln!(f, "{public_line}")?;
+    eprintln!("wrote {} (public key; the service reads it with --auth {dir})", path.display());
+    eprintln!("give the client this SECRET key over a private channel, then forget it:");
+    println!("{secret_b32}");
+    if let Some(onion) = onion {
+        let host = onion.trim_end_matches('/').trim_start_matches("http://").trim_end_matches(".onion");
+        eprintln!("C Tor clients: put this line in <ClientOnionAuthDir>/{name}.auth_private:");
+        println!("{host}:descriptor:x25519:{secret_b32}");
+    }
+    Ok(())
+}
+
+/// (`descriptor:x25519:<public>` line for the service, base32 secret for the client) from 32 random bytes.
+fn auth_key_lines(mut sk: [u8; 32]) -> (String, String) {
+    use tor_llcrypto::pk::curve25519::{PublicKey, StaticSecret};
+    // X25519 clamping (RFC 7748). x25519 clamps internally anyway; doing it here makes the exported secret the
+    // canonical form other Tor implementations generate.
+    sk[0] &= 248;
+    sk[31] &= 127;
+    sk[31] |= 64;
+    let public = PublicKey::from(&StaticSecret::from(sk));
+    let line = tor_hscrypto::pk::HsClientDescEncKey::from(public).to_string();
+    (line, data_encoding::BASE32_NOPAD.encode(&sk))
+}
+
 /// Accept one onion stream and splice it to 127.0.0.1:port in both directions until either side closes.
 async fn proxy(req: tor_hsservice::StreamRequest, port: u16) -> anyhow::Result<()> {
     let onion = req.accept(Connected::new_empty()).await?;
@@ -178,6 +225,36 @@ mod tests {
         let mut cfg = OnionServiceConfigBuilder::default();
         cfg.nickname(nick);
         assert!(cfg.build().is_ok());
+    }
+
+    // RFC 7748 section 6.1 X25519 vector (Alice): the .auth line must carry the matching public key, in the
+    // format Arti's restricted discovery parses, and the client secret must decode back to the clamped key.
+    #[test]
+    fn auth_key_matches_rfc7748_and_parses_in_arti() {
+        let hex = |s: &str| -> [u8; 32] {
+            let v: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect();
+            v.try_into().unwrap()
+        };
+        let sk = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let pk = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let (line, secret) = auth_key_lines(sk);
+        assert_eq!(line, format!("descriptor:x25519:{}", data_encoding::BASE32_NOPAD.encode(&pk)));
+        let parsed: tor_hscrypto::pk::HsClientDescEncKey = line.parse().expect("arti parses the .auth line");
+        assert_eq!(parsed.as_ref().as_bytes(), &pk);
+        let back = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()).unwrap();
+        assert_eq!((back[0] & 7, back[31] & 0xc0), (0, 0x40)); // clamped
+    }
+
+    #[test]
+    fn client_key_refuses_bad_names_and_overwrite() {
+        let dir = std::env::temp_dir().join(format!("asac-ck-{}", std::process::id()));
+        let d = dir.to_str().unwrap();
+        assert!(client_key("../x", d, None).is_err());
+        assert!(client_key("alice", d, None).is_ok());
+        assert!(client_key("alice", d, None).is_err()); // existing key is never overwritten
+        let text = std::fs::read_to_string(dir.join("alice.auth")).unwrap();
+        assert!(text.trim().parse::<tor_hscrypto::pk::HsClientDescEncKey>().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

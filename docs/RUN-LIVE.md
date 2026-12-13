@@ -136,7 +136,9 @@ board reachable over Tor and searchable:
 cargo run --release -p asac-onion-front -- board 8077 [conns_per_sec=5]
 # optional: proof-of-work DoS defense (per-client CPU cost under load)
 cargo run --release -p asac-onion-front --features pow -- board 8077
-# optional: PRIVATE board - only clients whose public keys are in ./clients/*.auth can connect
+# optional: PRIVATE board - only clients whose public keys are in ./clients/*.auth can connect.
+# One key per client: writes ./clients/alice.auth (public) and prints alice's SECRET key once.
+cargo run --release -p asac-onion-front -- client-key alice ./clients [<board-base32>.onion]
 cargo run --release -p asac-onion-front --features auth -- board 8077 --auth ./clients
 # then add that onion URL as a crawl seed for asac-server so approved posts are indexed:
 cargo run --release -p asac-server -- asac "http://<board-base32>.onion/"
@@ -148,8 +150,12 @@ limit: a Tor onion exposes no stable client identity (the anonymity guarantee), 
 possible. Per-client *cost* is the `--features pow` proof-of-work; restricting *who* may connect is onion
 client-auth via `--features auth -- ... --auth <dir>` (restricted discovery), where `<dir>` holds one
 `<name>.auth` file per client containing that client's public descriptor-encryption key — for a **private**
-service, not a public board. Generating/distributing those client keys is a client-side step (arti key
-tooling), not scripted here. The board's own gates — signature check, content filter, moderation queue — are
+service, not a public board. `client-key <name> <dir> [<onion>]` generates one: the public half goes to
+`<dir>/<name>.auth` (never overwritten), the secret is printed once (plus a ready `.auth_private` line for C Tor
+clients when the onion is given). Send the secret over a private channel. **Removing a `.auth` file does not
+reliably revoke that client** (Arti 0.47: introduction points are not rotated, so the client may still connect;
+restricted discovery is DoS resistance, not access control). To truly cut someone off, start the front under a
+new nickname (new onion address) and hand out fresh keys only to the clients you keep. The board's own gates — signature check, content filter, moderation queue — are
 the per-post defenses for a public board.
 
 Legal/safety: hosting third-party claims (e.g. about corruption) sits behind the Phase 3 gate

@@ -82,7 +82,9 @@ Ordered by how much it blocks an honest "private" claim:
    the Nym directory API was intermittently unreachable during testing (connects now retry 3x).
 4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
    The Codespace runbook exists; results not yet collected.
-5. **`--auth` client keys** — generating a client keypair is manual; needs a script.
+5. **`--auth` client keys — done 2026-12-13.** `asac-onion-front client-key <name> <dir> [<onion>]` writes the
+   public `.auth` file and prints the client secret (tested against RFC 7748 and Arti's own parser). Caveat from
+   Arti: deleting a `.auth` file does not reliably revoke a client; see [RUN-LIVE.md](RUN-LIVE.md).
 6. **Keyword PIR in the web client — done 2026-12-13** (verified locally, not yet over Tor). The page
    searches via `/kw/answer` + `/answer` with a constant fetch count, streams the tables into lean hints, and
    caches hints in IndexedDB keyed to `/version`. Remaining limit: setup still downloads each table once per

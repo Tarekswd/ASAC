@@ -264,13 +264,17 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arti-client",
+ "data-encoding",
  "futures",
+ "getrandom 0.2.17",
  "safelog",
  "tokio",
  "tokio-util",
  "tor-cell",
  "tor-config-path",
+ "tor-hscrypto",
  "tor-hsservice",
+ "tor-llcrypto",
  "tracing-subscriber",
 ]
 
