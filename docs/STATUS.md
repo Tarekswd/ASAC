@@ -86,15 +86,16 @@ Ordered by how much it blocks an honest "private" claim:
    the Nym directory API was intermittently unreachable during testing (connects now retry 3x).
 4. **Live Tor runs — mostly done 2026-12-13** (Linux/WSL, real Tor network; see RUN-LIVE.md). Board, rate limit,
    `--auth` and PIR over Tor pass. Open: `--features pow` was compiled in and ran, but PoW never visibly engaged
-   (not observable at this load); the wasm keyword-PIR client has not yet run through `asac-tor-bridge` over Tor.
+   (not observable at this load); the wasm keyword-PIR client ran through `asac-tor-bridge` over Tor (item 6).
    Found and fixed on the way: onion-front panicked at startup (no rustls CryptoProvider). On this Windows PC Arti
    stalls at "fetching a consensus" with high CPU (asac-server too), while the same code bootstraps in seconds in
    WSL; suspected local security software, not ASAC code.
 5. **`--auth` client keys — done 2026-12-13.** `asac-onion-front client-key <name> <dir> [<onion>]` writes the
    public `.auth` file and prints the client secret (tested against RFC 7748 and Arti's own parser). Caveat from
    Arti: deleting a `.auth` file does not reliably revoke a client; see [RUN-LIVE.md](RUN-LIVE.md).
-6. **Keyword PIR in the web client — done 2026-12-13** (verified locally; its server routes `/version`, `/records`,
-   `/kw/records` answer over live Tor, but the wasm client itself has not yet run through the bridge over Tor). The page
+6. **Keyword PIR in the web client — done 2026-12-13** and **verified over live Tor** (wasm client -> asac-tor-bridge ->
+   Tor Browser -> asac-server onion, 2026-12-13). Open: the keyword table is built from the 512-byte PIR records, so
+   private search only matches words in each page's first ~500 bytes (`onion routing`: 0 PIR vs 7 plain results). The page
    searches via `/kw/answer` + `/answer` with a constant fetch count, streams the tables into lean hints, and
    caches hints in IndexedDB keyed to `/version`. Remaining limit: setup still downloads each table once per
    corpus version (inherent to PIANO), and small corpora exhaust hints after a few searches (auto-rebuild).

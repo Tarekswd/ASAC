@@ -118,7 +118,8 @@ system `tor` daemon (SOCKS 9050), so every request crossed real Tor circuits to 
 | `--features pow` | built and running; no PoW activity observed at this load (our reading: Arti only raises PoW effort when intro points are under pressure; not verified) |
 | asac-server PIR routes | crawled 50 pages over Tor; `/version`, `/records` (25 860 B), `/kw/records` (311 056 B), `/?q=tor` (10 results) all served over Tor |
 | Native PIR over Tor | `asac-pir-client` indices 2, 17, 40, 63: every result byte-equal to the plain `/records` copy |
-| wasm keyword-PIR client via `asac-tor-bridge` | **not yet run** (needs a SOCKS proxy reachable from the browser's side) |
+| wasm keyword-PIR client via `asac-tor-bridge` | real wasm package in node -> Windows `asac-tor-bridge` -> Tor Browser SOCKS 9150 -> onion: `tor` -> 8 results, all containing the term; constant 11 fetches per search, 10-12.5 s each; hints exhausted after 4 searches at 64 records (expected). First 2-4 bridge connects failed (SOCKS rep 1/6) while Tor Browser built its first circuits; after that 18/18 parallel requests succeeded |
+| Recall limit found | `onion routing` -> 0 PIR results vs 7 from plain search: the keyword table is built from the **512-byte** PIR records, and neither word occurs in them (0 occurrences; `tor`: 85). Private search only sees each page's first ~500 bytes |
 
 Found while running: `asac-onion-front` panicked at startup (`Could not automatically determine the
 process-level CryptoProvider`); fixed by installing rustls' ring provider in `main`, as `asac-pir-client` does.
