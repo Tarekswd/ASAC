@@ -14,7 +14,7 @@ people running the service and the network in between. In concrete terms:
 | P1 | **Query content privacy** — the server never learns which records you fetched or which term you searched | The ASAC operator, a compromised server | PIANO single-server PIR; trivial-PIR (whole-corpus download, search runs in your browser) |
 | P2 | **Network anonymity** — the server never learns your IP | Operator, ISP, local network | Tor v3 onion service; the browser reaches it through Tor (bridge or Tor Browser) |
 | P3 | **No query logs** — nothing about a query is written down server-side | Later subpoena, server seizure | Policy ([PRIVACY.md](PRIVACY.md)) plus code: the PIR server and onion front log no per-request data |
-| P4 | **Timing / volume hiding** — an observer cannot tell real queries from idle time | Network observer watching your link | Decoy queries + Poisson cover-traffic scheduler (built, simulated; not deployed live) |
+| P4 | **Timing / volume hiding** — an observer cannot tell real queries from idle time | Network observer watching your link | Poisson cover traffic over the Nym mixnet (works live in a test, 2026-12-13; not yet in the product) |
 | P5 | **Pseudonymous publishing** — authors are known only by a signing key, never by identity | Readers, the operator | asac-board: ed25519-signed posts under a self-chosen handle, submitted over Tor |
 
 **What privacy does NOT mean here** (non-goals, from [THREAT-MODEL.md](THREAT-MODEL.md)): no protection
@@ -73,9 +73,13 @@ Ordered by how much it blocks an honest "private" claim:
 2. **Potato routing layer is designed, not built.** `crates/potato` is a Phase 0 smoke binary
    (bootstrap Tor, fetch one page); `potato-policy` holds only data types; there is no CGO, Conflux,
    Vegas, post-quantum handshake or vanguard code. The README previously overstated this.
-3. **P4 not deployed** — decoys/cover traffic run only in simulation. Nym transport: a live round trip
-   through the real mixnet passed on 2026-12-13 (`asac-mix-nym` `live_self_roundtrip`, 4.4 s); the search
-   service does not yet answer over Nym (no reply path), so ASAC queries do not travel over it yet.
+3. **P4 works live over Nym, not yet in the product (2026-12-13).** `asac-mix-nym::search`: a search
+   service answers over anonymous reply SURBs, and the client sends a constant Poisson-rate stream of
+   same-size packets (real PIR query or cover, 12 SURBs each), every one answered with a same-size reply.
+   Live test `live_private_search_under_cover_traffic` passed twice (4.1 s and 4.4 s; 2 real packets among
+   10-11 cover; service replied to every packet). Remaining: browsers can't use it (needs Nym's browser SDK
+   or a local Nym client); asac-server doesn't run the Nym service; hints are still downloaded over Tor/HTTP;
+   the Nym directory API was intermittently unreachable during testing (connects now retry 3x).
 4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
    The Codespace runbook exists; results not yet collected.
 5. **`--auth` client keys** — generating a client keypair is manual; needs a script.

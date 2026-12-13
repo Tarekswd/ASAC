@@ -360,8 +360,16 @@ name = "asac-mix-nym"
 version = "0.0.0"
 dependencies = [
  "asac-mix",
+ "asac-pir",
  "nym-sdk",
  "tokio",
+]
+
+[[package]]
+name = "asac-pir"
+version = "0.0.0"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ description = "Live Nym (Sphinx mixnet) backend for asac_mix::MixTransport: push
 
 [dependencies]
 asac-mix = { path = "../asac-mix" }
+asac-pir = { path = "../asac-pir" }  # P4 live search (src/search.rs); shares blake3 now that asac-pir takes 1.8.x
 # The live mixnet: deployed Rust Sphinx network. We never roll crypto -- Sphinx + mixing are Nym's.
 # STATUS (2026-10-31): BUILDS + offline test passes with the workarounds below. Build with the stable
 # toolchain (not the repo's 1.92): `cargo +stable test --manifest-path crates/asac-mix-nym/Cargo.toml`.
@@ -31,7 +32,7 @@ asac-mix = { path = "../asac-mix" }
 #      compiled on this target).
 nym-sdk = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.21-hanoi" }
 # nym-sdk is async; the MixTransport seam is sync, so this crate owns a runtime and block_on's each send.
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }  # time: the self-roundtrip test timeout
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }  # time: timeouts + Poisson sleeps; sync: reply oneshots
 
 [patch.crates-io]
 # Work around blocker #4: nym-client-core needs the YANKED tokio_with_wasm 0.10.1 (a wasm32-only dep). A path

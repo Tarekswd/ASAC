@@ -10,7 +10,9 @@ description = "Private information retrieval for trustless query privacy (PLAN.m
 
 [dependencies]
 # BLAKE3 keyed hash as the CSPRF for PIR offset derivation (never roll our own crypto, PLAN.md 2.3).
-blake3 = "=1.8.8"
+# Any 1.8.x: BLAKE3 output is fixed by the spec; a range (not an exact pin) lets asac-mix-nym share this crate
+# while nym-sdk needs blake3 <1.8.4. The workspace lockfile still pins the exact version.
+blake3 = "1.8"
 
 [lints]
 workspace = true

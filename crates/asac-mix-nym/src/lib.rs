@@ -13,6 +13,8 @@
 //! sleeps the scheduler delay on a plain thread, then calls `send`. Upgrade to a channel+task bridge if a
 //! caller needs to send from async context.
 
+pub mod search;
+
 use asac_mix::{MixError, MixTransport};
 use nym_sdk::mixnet::{IncludedSurbs, MixnetClient, MixnetMessageSender, Recipient};
 use tokio::runtime::Runtime;
