@@ -1,5 +1,9 @@
 # ASAC query-privacy policy (v1: no logs)
 
+> Updated 2026-12-13: for the full privacy definition (P1-P5), non-goals and current status, see
+> [STATUS.md](STATUS.md). asac-board stores submitted posts by design (they are public); this
+> no-log policy covers search queries.
+
 This documents the **no-query-log policy** that PLAN.md 4.3 #6 requires for ASAC v1, verified by code review,
 so it can be published. It is the table-stakes guarantee; the by-construction flagship (PIR + mixnet, PLAN 4.4)
 is separate and still in progress.

@@ -3,7 +3,8 @@
 **ASAC — Anti-Surveillance, Anti-Corruption.** A privacy-first routing layer and onion-service search engine,
 built on Tor and [Arti](https://gitlab.torproject.org/tpo/core/arti).
 
-> **Status: working prototype, not audited.** The Balanced client (Phases 0-1) and the full search engine
+> **Status: working prototype, not audited.** Current one-page status: [docs/STATUS.md](docs/STATUS.md).
+> The Potato routing layer is designed but not yet built (only a Phase 0 Tor smoke binary). The full search engine
 > pipeline — crawl over Tor, safety filter, BM25 index with persistence/freshness, authority ranking, and a
 > concurrent v3 onion-service front end — are built and tested, and live crawling over Tor (http + https) is
 > verified end to end. The flagship private-search mechanisms (single-server PIANO PIR, PIR-by-keyword, a

@@ -1,0 +1,101 @@
+# ASAC — Project status (2026-12-13)
+
+One page covering what "privacy" means in this project, what we set out to do, how, what is actually
+done, what is extra, what is still weak, and which local build artifacts can be deleted. Where this page
+and an older doc disagree, this page is newer. Every "done" claim names its evidence.
+
+## 1. What "privacy" means in ASAC
+
+ASAC protects **what you search for** and **who you are while searching or publishing**, against the
+people running the service and the network in between. In concrete terms:
+
+| # | Property | Against whom | Mechanism |
+|---|----------|--------------|-----------|
+| P1 | **Query content privacy** — the server never learns which records you fetched or which term you searched | The ASAC operator, a compromised server | PIANO single-server PIR; trivial-PIR (whole-corpus download, search runs in your browser) |
+| P2 | **Network anonymity** — the server never learns your IP | Operator, ISP, local network | Tor v3 onion service; the browser reaches it through Tor (bridge or Tor Browser) |
+| P3 | **No query logs** — nothing about a query is written down server-side | Later subpoena, server seizure | Policy ([PRIVACY.md](PRIVACY.md)) plus code: the PIR server and onion front log no per-request data |
+| P4 | **Timing / volume hiding** — an observer cannot tell real queries from idle time | Network observer watching your link | Decoy queries + Poisson cover-traffic scheduler (built, simulated; not deployed live) |
+| P5 | **Pseudonymous publishing** — authors are known only by a signing key, never by identity | Readers, the operator | asac-board: ed25519-signed posts under a self-chosen handle, submitted over Tor |
+
+**What privacy does NOT mean here** (non-goals, from [THREAT-MODEL.md](THREAT-MODEL.md)): no protection
+against a global passive adversary, a compromised device, browser fingerprinting, or denial of service.
+Board posts are **public by design** — the board hides the author, not the content. The operator can
+still see that *someone* used the service and roughly how often (global counts), but not who or what.
+
+## 2. Goals
+
+1. A search engine whose operator **cannot** see queries (P1), not one that merely promises not to look.
+2. Usable over Tor from a normal browser, with no install beyond Tor.
+3. A place to publish facts about corruption and abuse without exposing the author (P5).
+4. Stay legally safe: fail-closed content filtering, pre-moderation, no hosting of illegal media.
+5. Honest claims: nothing marked "private" until an external cryptographer has reviewed it.
+
+## 3. Methods
+
+- **PIR:** PIANO single-server PIR (preprocessing + sublinear online queries), plus keyword-to-index
+  mapping; trivial-PIR fallback for small corpora.
+- **Transport:** Arti 0.47 onion services; `asac-tor-bridge` lets a normal browser reach an onion via
+  local SOCKS; `asac-onion-front` puts any local service behind an onion.
+- **Abuse resistance without identity:** onion services expose no per-client identity, so limits are
+  global (token bucket + concurrency cap), per-client cost is Tor's proof-of-work (`--features pow`),
+  and "who may connect" is client authorization (`--auth`, restricted discovery).
+- **Publishing:** ed25519 signatures, pre-moderation queue (pending → approve → published), a
+  fail-closed text ContentFilter in front of submission.
+- **Evaluation:** unit tests per crate, Shadow network simulation, measured PIR costs.
+
+## 4. Achieved (with evidence)
+
+| What | Evidence |
+|------|----------|
+| PIR round trip over **live Tor** | 2026-12-03, [RUN-LIVE.md](RUN-LIVE.md) |
+| Browser term search over **live Tor** (query "privacy" returned real EFF/Tor pages) | 2026-12-03 run, onion `y6bcied2…4yd.onion` |
+| Live crawl over Tor (http + https), 50 pages | Codespace asac-server log |
+| Measured PIR cost: 64 rec → 0.79 ms … 16384 rec → 484 ms preprocessing, 256 B responses | [FLAGSHIP-DESIGN.md](FLAGSHIP-DESIGN.md) |
+| Cover traffic: Shadow sim, 6 trials, adversary at chance | [ROADMAP.md](ROADMAP.md) |
+| Audit fixes V1, V4, E1–E3 closed; PIR-SECURITY O2 closed in code | [ROADMAP.md](ROADMAP.md), [PIR-SECURITY.md](PIR-SECURITY.md) |
+| No per-request logging in pir-httpd, onion-front, bridge | Code audit 2026-12-13: these only log startup, rate-shedding and errors |
+| Search pipeline: crawl, safety filter, BM25 index, PageRank blend, onion front end | crates `asac-crawler`, `asac-safety`, `asac-index`, `asac-rank`, `asac-site` (unit tests) |
+
+## 5. Extras (beyond the original plan)
+
+- **WebAssembly browser client** with private term search (`search_corpus`) — search runs in the user's browser.
+- **asac-tor-bridge** — normal browser to onion without Tor Browser.
+- **`.potato` names** — friendly display names for onion sites (`aliases.json`); links still use the real onion.
+- **asac-board** — signed-pseudonym publishing with pre-moderation and content gate (6 tests).
+- **asac-onion-front** — generic onion reverse proxy with global rate limit, optional PoW and client auth.
+
+## 6. Needs enhancement
+
+Ordered by how much it blocks an honest "private" claim:
+
+1. **External cryptographer review** — PIR-SECURITY O4 (PIANO deferred obligations) and O5 (wall-clock
+   timing leak) are open. Until closed, P1 is "tested mechanism", not guarantee.
+2. **Potato routing layer is designed, not built.** `crates/potato` is a Phase 0 smoke binary
+   (bootstrap Tor, fetch one page); `potato-policy` holds only data types; there is no CGO, Conflux,
+   Vegas, post-quantum handshake or vanguard code. The README previously overstated this.
+3. **P4 not deployed** — decoys/cover traffic run only in simulation; Nym live transport never run.
+4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
+   The Codespace runbook exists; results not yet collected.
+5. **`--auth` client keys** — generating a client keypair is manual; needs a script.
+6. **Keyword PIR in the web client** — the browser uses trivial-PIR (downloads the whole corpus);
+   fine at 16 records, does not scale. Wire the sublinear keyword-PIR path.
+7. **Board handle squatting** — handles are not unique; readers must check the key fingerprint.
+8. **Stale docs** — [PRIVACY.md](PRIVACY.md) predates the board (which stores posts by design) and the
+   onion front; update it to point here.
+9. **Legal gate (Phase 3)** — partner organization and counsel still open; external review pending
+   before continuing.
+
+## 7. Deletable local build artifacts
+
+None of these are tracked in git; all can be regenerated.
+
+| Path (under `custom_search_engine/`) | Size | Safe? | Regenerate with |
+|---|---|---|---|
+| `ASAC/target/` | 7.0 GB | Yes | `cargo build` (slow first build) |
+| `ASAC/crates/asac-web/target/` | 492 MB | Yes | `wasm-pack build` |
+| `tokio_with_wasm_proc-0.10.1/` (workspace root) | 469 KB | Yes — unreferenced; the real copy is `ASAC/vendor/` | — |
+| `ASAC/docs/ASAC-PRESENTATION.pptx.bak`, `.pptx.bak2` | small | Yes — old backups of the deck | — |
+| `PLAN.md` (workspace root) | 605 lines | Yes — older copy; `ASAC/PLAN.md` is current | — |
+
+**Keep:** `ASAC/crates/asac-web/www/pkg/` and `pkg-node/` (needed to serve the search page; gitignored),
+`ASAC-OVERVIEW.pdf`, and the presentation / talk script / budget files (deliverables, currently untracked).
