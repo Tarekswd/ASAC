@@ -77,8 +77,11 @@ Ordered by how much it blocks an honest "private" claim:
 4. **Not yet run over live Tor:** asac-board, onion-front rate limit, `--features pow`, `--auth`.
    The Codespace runbook exists; results not yet collected.
 5. **`--auth` client keys** — generating a client keypair is manual; needs a script.
-6. **Keyword PIR in the web client** — the browser uses trivial-PIR (downloads the whole corpus);
-   fine at 16 records, does not scale. Wire the sublinear keyword-PIR path.
+6. **Keyword PIR in the web client — done 2026-12-13** (verified locally, not yet over Tor). The page
+   searches via `/kw/answer` + `/answer` with a constant fetch count, streams the tables into lean hints, and
+   caches hints in IndexedDB keyed to `/version`. Remaining limit: setup still downloads each table once per
+   corpus version (inherent to PIANO), and small corpora exhaust hints after a few searches (auto-rebuild).
+   Two PIANO leaks were found and fixed on the way: PIR-SECURITY O7 (replacement order) and O8 (32-bit seed).
 7. **Board handle squatting** — handles are not unique; readers must check the key fingerprint.
 8. **Stale docs** — [PRIVACY.md](PRIVACY.md) predates the board (which stores posts by design) and the
    onion front; update it to point here.

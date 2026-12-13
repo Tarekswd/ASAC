@@ -90,13 +90,19 @@ cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9150
 ```
 
 Open `http://127.0.0.1:8000`, set the **Private search** endpoint to `http://127.0.0.1:8098`, click
-**Load corpus** (fetches `/records` over Tor — a couple of seconds the first time), then search real terms
-(`tor`, `privacy`, `history`). The index-by-fetch box on the same page uses the identical endpoint and the
-`Connect` / `Fetch privately` buttons for the raw PIR split.
+**Connect**, then search real terms (`tor`, `privacy`, `history`).
+
+**Since 2026-12-13 the page searches by keyword-PIR, not by downloading and scanning the corpus.** Connect
+fetches `/version`, `/records` and `/kw/records` once and streams them into small secret PIANO hints cached
+in the browser (IndexedDB). Each search then sends exactly 3 keyword batches to `/kw/answer` and a constant
+number of document batches to `/answer`, whatever the query. A later visit with an unchanged `/version`
+downloads nothing. When the hint budget is used up (about 5 searches on a 64-record corpus; it grows with
+corpus size), the page rebuilds the hints automatically. The 2026-12-03 run above predates this and used the
+old download-and-scan search. Verified locally against `asac-pir-httpd` (2026-12-13); not yet re-run over Tor.
 
 On Windows the bridge is a pure-std TCP relay, so a plain `cargo run` (GNU toolchain) builds it; it needs
 no arti. If the browser shows `ERR_CONNECTION_REFUSED` on `:8098`, the bridge process is not running
-(closed window / firewall block) — re-run it. If `Load corpus` errors, the bridge window prints `bridge:
+(closed window / firewall block) — re-run it. If `Connect` errors, the bridge window prints `bridge:
 <reason>` (e.g. the onion's descriptor is not published yet).
 
 ## Posting board (`asac-board`) — signed pseudonyms + pre-moderation

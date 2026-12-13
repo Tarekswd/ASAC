@@ -17,19 +17,13 @@
 use std::collections::{HashMap, HashSet};
 
 use asac_index::{AsacIndex, AsacReader};
+#[cfg(test)]
+use asac_pir::keyword::MAX_DOCS_PER_TERM;
+use asac_pir::keyword::{build_table, find, locate, perfect_square_at_least, BUCKET_WIDTH};
 use asac_pir::single_server::{
     logical_query, preprocess_streaming, ClientState, Params, Permutation, Server, SingleServerDb,
 };
 use asac_rank::{blend, Authority};
-
-/// Smallest perfect square >= n, and at least 4 (PIR needs sqrt(n) >= 2).
-fn perfect_square_at_least(n: usize) -> usize {
-    let mut s = (n as f64).sqrt().ceil() as usize;
-    if s < 2 {
-        s = 2;
-    }
-    s * s
-}
 
 /// A private-search instance: a public term directory, the server's PIR database, and the client's PIR hints.
 pub struct PrivateSearch {
@@ -116,12 +110,6 @@ impl PrivateSearch {
 // real corpus needs it (FLAGSHIP-DESIGN.md F2/F3). Query-privacy is the empirically-tested mechanism; the
 // formal argument and external review are the F6 gate.
 
-const FP_LEN: usize = 8;
-const MAX_DOCS_PER_TERM: usize = 16;
-const MAX_ENTRIES_PER_BUCKET: usize = 8;
-const ENTRY_LEN: usize = FP_LEN + 1 + MAX_DOCS_PER_TERM * 4; // fingerprint + count + doc-ids (u32 LE)
-const BUCKET_WIDTH: usize = MAX_ENTRIES_PER_BUCKET * ENTRY_LEN;
-
 /// A private keyword index: term -> posting list (doc ids), retrievable without the server learning the term.
 pub struct PrivateKeyword {
     n_buckets: usize, // perfect square (PIANO requirement)
@@ -130,41 +118,13 @@ pub struct PrivateKeyword {
     hints: ClientState,
 }
 
-/// term -> (bucket index, 8-byte fingerprint). The hash is public; PIR is what hides which bucket is fetched.
-fn locate(term: &str, n_buckets: usize) -> (usize, [u8; FP_LEN]) {
-    let h = blake3::hash(term.as_bytes());
-    let h = h.as_bytes();
-    let bucket = (u64::from_le_bytes(h[0..8].try_into().unwrap()) % n_buckets as u64) as usize;
-    let mut fp = [0u8; FP_LEN];
-    fp.copy_from_slice(&h[8..8 + FP_LEN]);
-    (bucket, fp)
-}
-
 impl PrivateKeyword {
     /// Build the PIR keyword table from `entries` (each a term and its posting list of doc ids). The number of
     /// lookups the result can serve is bounded by PIANO's query budget, which grows with sqrt(buckets) — a
     /// realistic corpus has plenty of headroom; a handful of terms does not.
     pub fn build<S: AsRef<str>>(entries: &[(S, Vec<u32>)], seed: u64) -> Self {
-        let n = perfect_square_at_least(entries.len().max(1));
-        let mut buckets = vec![vec![0u8; BUCKET_WIDTH]; n];
-        let mut fill = vec![0usize; n];
-
-        for (term, posting) in entries {
-            let (bucket, fp) = locate(term.as_ref(), n);
-            if fill[bucket] >= MAX_ENTRIES_PER_BUCKET {
-                continue; // bucket full: entry dropped (see shortcut)
-            }
-            let off = fill[bucket] * ENTRY_LEN;
-            let e = &mut buckets[bucket][off..off + ENTRY_LEN];
-            e[0..FP_LEN].copy_from_slice(&fp);
-            let count = posting.len().min(MAX_DOCS_PER_TERM);
-            e[FP_LEN] = count as u8;
-            for (j, &doc) in posting.iter().take(MAX_DOCS_PER_TERM).enumerate() {
-                let p = FP_LEN + 1 + j * 4;
-                e[p..p + 4].copy_from_slice(&doc.to_le_bytes());
-            }
-            fill[bucket] += 1;
-        }
+        let buckets = build_table(entries);
+        let n = buckets.len();
 
         let perm = Permutation::from_seed(n, seed);
         let mut permuted = vec![Vec::new(); n];
@@ -194,22 +154,7 @@ impl PrivateKeyword {
         let (bucket, fp) = locate(term, self.n_buckets);
         let server = Server::new(&self.server_db);
         let rec = logical_query(&mut self.hints, &self.perm, bucket, &server)?;
-
-        for slot in 0..MAX_ENTRIES_PER_BUCKET {
-            let off = slot * ENTRY_LEN;
-            let entry = &rec[off..off + ENTRY_LEN];
-            if entry[0..FP_LEN] == fp && fp != [0u8; FP_LEN] {
-                let count = (entry[FP_LEN] as usize).min(MAX_DOCS_PER_TERM);
-                let docs = (0..count)
-                    .map(|j| {
-                        let p = FP_LEN + 1 + j * 4;
-                        u32::from_le_bytes(entry[p..p + 4].try_into().unwrap())
-                    })
-                    .collect();
-                return Some(docs);
-            }
-        }
-        None
+        find(&rec, &fp)
     }
 }
 

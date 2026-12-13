@@ -4,6 +4,9 @@
 //! this binary proves the browser<->server split locally):
 //!   GET  /records  -> the record set, so the client can `preprocess` its PIANO hints once.
 //!   POST /answer    -> body is an index batch; returns XOR over those records (`Server::answer`).
+//!   GET  /kw/records, POST /kw/answer -> the same pair over the keyword table (`asac_pir::keyword`), so the
+//!                     browser can search by term privately.
+//!   GET  /version   -> public tag of the current corpus, so the browser can reuse cached hints.
 //!
 //! The index batch is UNTRUSTED and validated by `asac_pir::wire::decode_indices` (bounds + size) before
 //! `Server::answer`, which would otherwise panic out of range. Wire format: see `asac_pir::wire`.
@@ -15,7 +18,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use asac_pir::single_server::{Server, SingleServerDb};
-use asac_pir::wire;
+use asac_pir::{keyword, wire};
 
 const MAX_BODY: usize = 1 << 20; // 1 MiB cap on a POST body (untrusted)
 
@@ -83,11 +86,32 @@ fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = stream.write_all(body);
 }
 
-fn serve(stream: &mut TcpStream, records: &[Vec<u8>], db: &SingleServerDb) {
+/// One PIR-served table: its records and the database built from them.
+struct Table {
+    records: Vec<Vec<u8>>,
+    db: SingleServerDb,
+}
+
+impl Table {
+    fn new(records: Vec<Vec<u8>>) -> Self {
+        let db = SingleServerDb::from_records(&records); // panics loudly if not a perfect square
+        Self { records, db }
+    }
+}
+
+fn serve(stream: &mut TcpStream, docs: &Table, kw: &Table, version: &str) {
     let Some((method, path, body)) = read_request(stream) else {
         return;
     };
-    match (method.as_str(), path.as_str()) {
+    if path == "/version" {
+        return respond(stream, "200 OK", version.as_bytes());
+    }
+    let (t, path) = match path.strip_prefix("/kw") {
+        Some(rest) => (kw, rest),
+        None => (docs, path.as_str()),
+    };
+    let (records, db) = (&t.records, &t.db);
+    match (method.as_str(), path) {
         ("OPTIONS", _) => respond(stream, "204 No Content", b""),
         ("GET", "/records") => respond(stream, "200 OK", &wire::encode_records(records)),
         ("POST", "/answer") => match wire::decode_indices(&body, records.len()) {
@@ -98,28 +122,60 @@ fn serve(stream: &mut TcpStream, records: &[Vec<u8>], db: &SingleServerDb) {
     }
 }
 
-/// Fixed demo corpus: count must be a perfect square (asac-pir requires it). Stand-in for the real index.
+/// Fixed demo corpus as "title\turl\ttext" records (the shape asac-server serves): count must be a perfect
+/// square (asac-pir requires it). Stand-in for the real index.
 fn demo_records() -> Vec<Vec<u8>> {
     [
-        "apple pie recipe", "onion routing explained", "private information retrieval",
-        "tor hidden services", "loopix cover traffic", "sphinx mixnet", "bm25 ranking",
-        "pagerank authority", "wasm client", "shadow simulator", "nym gateway", "arti rust tor",
-        "keyword pir", "decoy queries", "metadata privacy", "search engine",
+        "apple pie recipe",
+        "onion routing explained",
+        "private information retrieval",
+        "tor hidden services",
+        "loopix cover traffic",
+        "sphinx mixnet",
+        "bm25 ranking",
+        "pagerank authority",
+        "wasm client",
+        "shadow simulator",
+        "nym gateway",
+        "arti rust tor",
+        "keyword pir",
+        "decoy queries",
+        "metadata privacy",
+        "search engine",
     ]
     .iter()
-    .map(|s| s.as_bytes().to_vec())
+    .map(|s| {
+        format!(
+            "{s}\thttps://example.org/{}\tdemo record about {s}",
+            s.replace(' ', "-")
+        )
+        .into_bytes()
+    })
     .collect()
 }
 
 fn main() {
-    let port: u16 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(8099);
-    let records = demo_records();
-    let db = SingleServerDb::from_records(&records); // panics loudly if the corpus is not a perfect square
+    let port: u16 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8099);
+    let mut recs = demo_records();
+    recs.resize(
+        keyword::perfect_square_at_least(recs.len().max(keyword::MIN_BUCKETS)),
+        Vec::new(),
+    ); // budget floor
+    let docs = Table::new(recs);
+    let kw = Table::new(keyword::table_from_records(&docs.records));
+    let version = keyword::corpus_version(&docs.records, &kw.records);
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind 127.0.0.1");
-    eprintln!("asac-pir-httpd on http://127.0.0.1:{port}  (GET /records, POST /answer) - {} records", records.len());
+    eprintln!(
+        "asac-pir-httpd on http://127.0.0.1:{port}  (/records /answer /kw/records /kw/answer /version) - {} records, {} keyword buckets",
+        docs.records.len(),
+        kw.records.len()
+    );
     for stream in listener.incoming() {
         match stream {
-            Ok(mut s) => serve(&mut s, &records, &db),
+            Ok(mut s) => serve(&mut s, &docs, &kw, &version),
             Err(_) => continue,
         }
     }

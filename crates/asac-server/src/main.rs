@@ -27,7 +27,7 @@ use asac_crawler::{crawl, CrawlConfig};
 use asac_fetch::TorFetcher;
 use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend};
 use asac_pir::single_server::{Server, SingleServerDb};
-use asac_pir::wire;
+use asac_pir::{keyword, wire};
 use asac_rank::Authority;
 use asac_site::handle;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -117,7 +117,13 @@ fn main() -> Result<()> {
     match recrawl_interval(std::env::var("ASAC_RECRAWL_SECS").ok().as_deref()) {
         Some(interval) => {
             eprintln!("scheduled re-crawl every {}s", interval.as_secs());
-            spawn_recrawl(index, args[2..].to_vec(), interval, authority.clone(), pir.clone());
+            spawn_recrawl(
+                index,
+                args[2..].to_vec(),
+                interval,
+                authority.clone(),
+                pir.clone(),
+            );
         }
         None => drop(index),
     }
@@ -127,17 +133,47 @@ fn main() -> Result<()> {
     rt.block_on(serve(reader, authority, pir, &nickname))
 }
 
-/// The PIR corpus (record set + the DB built from it, kept consistent) for the /records and /answer routes.
+/// The PIR corpus, kept consistent: the document records (/records, /answer), the keyword table built from them
+/// (/kw/records, /kw/answer) so a client can search by term without the server learning it, and a public
+/// version tag (/version) so clients know when their cached hints are stale.
 struct PirCorpus {
     records: Vec<Vec<u8>>,
     db: SingleServerDb,
+    kw: Vec<Vec<u8>>,
+    kw_db: SingleServerDb,
+    version: String,
 }
 
 impl PirCorpus {
     fn from_docs(docs: &[asac_crawler::CrawledDoc]) -> Self {
         let records = pir_records_from_docs(docs);
         let db = SingleServerDb::from_records(&records);
-        Self { records, db }
+        let kw = keyword::table_from_records(&records);
+        let kw_db = SingleServerDb::from_records(&kw);
+        let version = keyword::corpus_version(&records, &kw);
+        Self {
+            records,
+            db,
+            kw,
+            kw_db,
+            version,
+        }
+    }
+
+    fn is_route(target: &str) -> bool {
+        matches!(
+            target,
+            "/version" | "/records" | "/answer" | "/kw/records" | "/kw/answer"
+        )
+    }
+
+    /// Answer a PIR route (see [`is_route`](Self::is_route)).
+    fn route(&self, method: &str, target: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
+        match target {
+            "/version" => ("200 OK", self.version.clone().into_bytes()),
+            "/kw/records" | "/kw/answer" => pir_response(method, &target[3..], body, &self.kw, &self.kw_db),
+            _ => pir_response(method, target, body, &self.records, &self.db),
+        }
     }
 }
 
@@ -164,7 +200,13 @@ fn recrawl_interval(raw: Option<&str>) -> Option<Duration> {
 /// Re-crawl `seeds` every `interval` on a dedicated thread, upserting into `index` and recomputing `authority`;
 /// serving readers (which share the underlying index) pick up each commit, and request tasks read the new
 /// authority on their next request. Runs the sync `TorFetcher` off the async runtime.
-fn spawn_recrawl(mut index: AsacIndex, seeds: Vec<String>, interval: Duration, authority: SharedAuthority, pir: SharedPir) {
+fn spawn_recrawl(
+    mut index: AsacIndex,
+    seeds: Vec<String>,
+    interval: Duration,
+    authority: SharedAuthority,
+    pir: SharedPir,
+) {
     thread::spawn(move || {
         let fetcher = match TorFetcher::bootstrap(USER_AGENT) {
             Ok(f) => f,
@@ -262,7 +304,7 @@ async fn serve(
                         Err(e) => { eprintln!("accept failed: {e}"); return; }
                     };
                     // Per-request timeout: a stalled client can't tie up a slot indefinitely.
-                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir.records, &pir.db)).await {
+                    match timeout(REQUEST_TIMEOUT, serve_one(stream, &reader, &authority, &pir)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => eprintln!("request failed: {e}"),
                         Err(_) => eprintln!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
@@ -284,8 +326,7 @@ async fn serve_one<S>(
     mut stream: S,
     reader: &AsacReader,
     authority: &Authority,
-    pir_records: &[Vec<u8>],
-    pir_db: &SingleServerDb,
+    pir: &PirCorpus,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -295,10 +336,10 @@ where
 
     // Private-query routes answer binary and need the request body (the index batch), so branch before the
     // HTML handler. The deployment plan: these are the onion-served PIR endpoints the wasm client talks to.
-    if matches!(target.as_str(), "/records" | "/answer") {
+    if PirCorpus::is_route(&target) {
         let method = parse_request_method(&head).unwrap_or_default();
         let body = read_request_body(&mut stream, &head).await?;
-        let (status, out) = pir_response(&method, &target, &body, pir_records, pir_db);
+        let (status, out) = pir.route(&method, &target, &body);
         stream.write_all(&http_binary(status, &out)).await?;
         stream.flush().await?;
         stream.close().await?;
@@ -316,7 +357,7 @@ where
 }
 
 /// Build the PIR record set from the crawled docs: one record per doc ("title\turl\ttext", byte-capped), the
-/// count padded up to a perfect square (asac-pir requires it) with empty records.
+/// count padded up to a perfect square >= 64 (asac-pir requires a square) with empty records.
 fn pir_records_from_docs(docs: &[asac_crawler::CrawledDoc]) -> Vec<Vec<u8>> {
     const MAX_REC: usize = 512; // cap record width to bound the PIR DB size (shortcut: fine for a top-N index)
     let mut recs: Vec<Vec<u8>> = docs
@@ -327,9 +368,12 @@ fn pir_records_from_docs(docs: &[asac_crawler::CrawledDoc]) -> Vec<Vec<u8>> {
             b
         })
         .collect();
-    let n = recs.len().max(4);
-    let s = (n as f64).sqrt().ceil() as usize;
-    recs.resize(s * s, Vec::new()); // pad up to a perfect square >= 4 with empty records
+    // Pad with empty records to a perfect square of at least MIN_BUCKETS: a tiny table has a tiny PIANO hint
+    // budget and would force clients to re-download every couple of searches.
+    recs.resize(
+        keyword::perfect_square_at_least(recs.len().max(keyword::MIN_BUCKETS)),
+        Vec::new(),
+    );
     recs
 }
 
@@ -355,7 +399,12 @@ fn pir_response(
 
 /// First token of the request line (the HTTP method).
 fn parse_request_method(head: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(head).lines().next()?.split_whitespace().next().map(str::to_string)
+    String::from_utf8_lossy(head)
+        .lines()
+        .next()?
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
 }
 
 /// `Content-Length` of a request head (0 if absent/unparseable).
@@ -372,7 +421,11 @@ fn content_length_of(head: &[u8]) -> usize {
 async fn read_request_body<S: AsyncRead + Unpin>(stream: &mut S, head: &[u8]) -> std::io::Result<Vec<u8>> {
     const CAP: usize = 1 << 20; // 1 MiB (untrusted)
     let clen = content_length_of(head).min(CAP);
-    let start = head.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(head.len());
+    let start = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(head.len());
     let mut body = head.get(start..).unwrap_or(&[]).to_vec();
     let mut chunk = [0u8; 1024];
     while body.len() < clen {
@@ -470,10 +523,10 @@ mod tests {
 
     #[test]
     fn pir_records_padded_to_perfect_square() {
-        let r = pir_records_from_docs(&[]); // no docs -> 4 empty records (smallest perfect square asac-pir allows)
+        let r = pir_records_from_docs(&[]); // no docs -> 64 empty records (the MIN_BUCKETS budget floor)
         let s = (r.len() as f64).sqrt() as usize;
         assert_eq!(s * s, r.len());
-        assert!(r.len() >= 4);
+        assert_eq!(r.len(), 64);
     }
 
     #[test]
@@ -485,7 +538,12 @@ mod tests {
 
     #[test]
     fn pir_response_serves_records_answers_and_rejects() {
-        let records: Vec<Vec<u8>> = vec![b"aaaa".to_vec(), b"bbbb".to_vec(), b"cccc".to_vec(), b"dddd".to_vec()];
+        let records: Vec<Vec<u8>> = vec![
+            b"aaaa".to_vec(),
+            b"bbbb".to_vec(),
+            b"cccc".to_vec(),
+            b"dddd".to_vec(),
+        ];
         let db = SingleServerDb::from_records(&records);
         // GET /records round-trips the record set
         let (st, body) = pir_response("GET", "/records", &[], &records, &db);
@@ -498,9 +556,28 @@ mod tests {
         let expect: Vec<u8> = records[0].iter().zip(&records[1]).map(|(a, b)| a ^ b).collect();
         assert_eq!(ans, expect);
         // out-of-range index is rejected before answer() (would otherwise panic)
-        assert_eq!(pir_response("POST", "/answer", &wire::encode_indices(&[99]), &records, &db).0, "400 Bad Request");
+        assert_eq!(
+            pir_response("POST", "/answer", &wire::encode_indices(&[99]), &records, &db).0,
+            "400 Bad Request"
+        );
         // unknown route
-        assert_eq!(pir_response("GET", "/answer", &[], &records, &db).0, "404 Not Found");
+        assert_eq!(
+            pir_response("GET", "/answer", &[], &records, &db).0,
+            "404 Not Found"
+        );
+    }
+
+    #[test]
+    fn corpus_routes_keyword_table_and_version() {
+        let pir = PirCorpus::from_docs(&[]);
+        assert!(PirCorpus::is_route("/kw/answer") && !PirCorpus::is_route("/search"));
+        let (st, v) = pir.route("GET", "/version", &[]);
+        assert_eq!((st, v.len()), ("200 OK", 16));
+        let (st, body) = pir.route("GET", "/kw/records", &[]);
+        assert_eq!(st, "200 OK");
+        assert_eq!(wire::decode_records(&body), Some(pir.kw.clone()));
+        let (st, ans) = pir.route("POST", "/kw/answer", &wire::encode_indices(&[0, 1]));
+        assert_eq!((st, ans.len()), ("200 OK", keyword::BUCKET_WIDTH));
     }
 
     #[test]
@@ -562,7 +639,7 @@ mod tests {
         let pir = PirCorpus::from_docs(&[]); // unused here (the stalled client never completes a request)
         let res = timeout(
             Duration::from_millis(50),
-            serve_one(Stalled, &reader, &authority, &pir.records, &pir.db),
+            serve_one(Stalled, &reader, &authority, &pir),
         )
         .await;
         assert!(

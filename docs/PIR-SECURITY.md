@@ -91,7 +91,17 @@ default.
   from secret delays — so predictable delays do not reveal which sends were real. (Still confirm this
   distribution argument in review.)
 
-Only once O1-O6 are resolved and an external cryptographer has reviewed this argument does any public
+- **O7 — Replacement order leaked the target chunk. Fixed in code (2026-12-13).** `query_begin` sends, in the
+  target's chunk, a replacement index; replacements used to be offsets `0, 1, 2, ...` taken in that fixed order,
+  while every other chunk shows a PRF-random offset, so the server could pick out the target chunk (about half
+  the bits of the record index). Replacement offsets are now a PRF-keyed random subset in random order
+  (`replacement_offsets`); regression test `replacement_offset_in_target_chunk_is_not_fixed`. For review: this
+  is part of O4.
+- **O8 — Short browser seed. Fixed in code (2026-12-13).** The wasm client derived the PIANO key from a 32-bit
+  seed, which a server could enumerate to recompute the client's offsets. The client now takes 64 bytes from
+  `crypto.getRandomValues` and passes full 32-byte keys (`preprocess_streaming_keyed`).
+
+Only once O1-O8 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 
 ## 6. Formal arguments (DRAFT, for review)

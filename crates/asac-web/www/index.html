@@ -20,31 +20,21 @@
 </head>
 <body>
 <h1><img src="icon.svg" alt="" width="30" height="30" style="vertical-align:-7px;margin-right:9px">ASAC private-search client &mdash; wasm demo</h1>
-<p class="note"><b>Prototype.</b> The private retrieval below is the <b>real split</b>: your browser builds the
-query, only an index batch is sent to an <code>asac-pir-httpd</code> server, and the record is recovered here.
-The transport is a plain localhost endpoint for now (the Tor bridge is the next step).</p>
+<p class="note"><b>Prototype, not audited.</b> Search is keyword-PIR over PIANO: your browser turns each term into
+private index batches, the server XORs records without learning which, and results are recovered here.</p>
 
 <fieldset>
   <legend>Private search</legend>
-  <p>Your browser downloads the full record set once, then searches it <b>locally</b> &mdash; the server never
-  sees your query (trivial-PIR; keyword-PIR is the planned sublinear upgrade). Start a server first
-  (<code>asac-pir-httpd</code>, or <code>asac-server</code> over Tor via <code>asac-tor-bridge</code>).</p>
+  <p>On first connect your browser streams the document and keyword tables once into small secret hints, kept on
+  this device (IndexedDB) until the server's corpus changes. Every search then sends a fixed number of private
+  index batches (3 keyword + a constant number of documents), so the server learns neither your terms nor your
+  results. Start a server first (<code>asac-pir-httpd</code>, or <code>asac-server</code> over Tor via
+  <code>asac-tor-bridge</code>).</p>
   <p>Endpoint: <input id="sep" value="http://127.0.0.1:8099" style="width:16rem">
-     <button id="load">Load corpus</button> <span id="loadOut"></span></p>
+     <button id="load">Connect</button> <span id="loadOut"></span></p>
   <p><input id="q" placeholder="search terms&hellip;" style="width:22rem" disabled>
      <button id="go" disabled>Search</button></p>
   <div id="results" class="out"></div>
-</fieldset>
-
-<fieldset>
-  <legend>Private retrieval by index (the PIR split, step by step)</legend>
-  <p>Run <code>cargo run -p asac-pir-httpd -- 8099</code> first, then:</p>
-  <p>Endpoint: <input id="ep" value="http://127.0.0.1:8099" style="width:16rem">
-     <button id="conn">Connect &amp; preprocess</button> <span id="connOut"></span></p>
-  <p>Fetch index (0&ndash;15): <input id="idx" type="number" value="2" min="0" max="15" style="width:4rem">
-     <button id="pir" disabled>Fetch privately</button></p>
-  <div class="out" id="pirOut"></div>
-  <p class="note">Only the index batch leaves your browser; the server never learns which record you fetch.</p>
 </fieldset>
 
 <fieldset>
@@ -66,63 +56,101 @@ metadata</textarea>
 </fieldset>
 
 <script type="module">
-  import init, { PirSession, search_corpus, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
+  import init, { KeywordSession, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
   const seed = () => crypto.getRandomValues(new Uint32Array(1))[0];   // real entropy from the browser
   const $ = id => document.getElementById(id);
-  const ep = () => $("ep").value.replace(/\/+$/, "");
   const sep = () => $("sep").value.replace(/\/+$/, "");
   const esc = s => { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; };
   await init();
   let sess = null;
-  let corpus = null;
   // .potato petname layer (ROADMAP Phase 4): DISPLAY-only. Rewrites known <base32>.onion hosts to their
   // name.potato label; links/requests keep the real .onion (RFC 7686 is fixed). Map is aliases.json.
   let aliases = {};
   fetch("aliases.json").then(r => r.ok ? r.json() : {}).then(a => { aliases = a || {}; }).catch(() => {});
   const potato = u => { for (const [onion, name] of Object.entries(aliases)) u = u.replaceAll(onion, name); return u; };
 
+  // Hint cache: the SECRET hint state stays on this device, keyed by endpoint, and is reused while /version matches.
+  const idb = (mode, f) => new Promise((ok, no) => {
+    const open = indexedDB.open("asac", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("hints");
+    open.onerror = () => no(open.error);
+    open.onsuccess = () => {
+      const t = open.result.transaction("hints", mode), req = f(t.objectStore("hints"));
+      t.oncomplete = () => ok(req.result); t.onerror = () => no(t.error);
+    };
+  });
+  // Saved after every *_begin, before the batch is sent: a closed tab must never replay a consumed hint.
+  const saveHints = () => idb("readwrite", st => st.put(sess.export_state(), sep()));
+  const bytes = async path => new Uint8Array(await (await fetch(sep() + path)).arrayBuffer());
+  const post = async (path, body) => {
+    const r = await fetch(sep() + path, { method: "POST", body });
+    if (!r.ok) throw new Error(path + " -> " + r.status);
+    return new Uint8Array(await r.arrayBuffer());
+  };
+  const version = async () => (await fetch(sep() + "/version")).text();
+
+  async function connect(fresh) {
+    const ver = await version();
+    if (!fresh) {
+      const saved = await idb("readonly", st => st.get(sep())).catch(() => null);
+      if (saved) {
+        try {
+          const s = KeywordSession.restore(saved);
+          if (s.version() === ver) { sess = s; return "hints restored from this device (nothing downloaded)"; }
+        } catch (_) { /* corrupt cache: rebuild below */ }
+      }
+    }
+    const [d, k] = await Promise.all([bytes("/records"), bytes("/kw/records")]);
+    sess = new KeywordSession(d, k, crypto.getRandomValues(new Uint8Array(64)), ver);
+    await saveHints();
+    return `downloaded ${((d.length + k.length) / 1024).toFixed(1)} KB once; hints built and cached`;
+  }
+
+  async function privateSearch(q) {
+    if ((await version()) !== sess.version()) await connect(true);   // server re-crawled: old hints are stale
+    const out = [];
+    for (let i = 0, n = sess.start(q); i < n; i++) {
+      const b = sess.kw_begin(i, seed()); await saveHints();
+      sess.kw_finish(await post("/kw/answer", b));
+    }
+    for (let j = 0, n = sess.plan_docs(seed()); j < n; j++) {
+      const b = sess.doc_begin(j); await saveHints();
+      const r = sess.doc_finish(await post("/answer", b));
+      if (r) out.push(r);
+    }
+    await saveHints();
+    return out;
+  }
+
   $("load").onclick = async () => {
-    $("loadOut").textContent = "loading...";
+    $("loadOut").textContent = "connecting...";
     try {
-      corpus = new Uint8Array(await (await fetch(sep() + "/records")).arrayBuffer());
-      $("loadOut").textContent = "corpus loaded";
+      $("loadOut").textContent = await connect(false);
       $("q").disabled = false; $("go").disabled = false;
     } catch (e) { $("loadOut").textContent = "error: " + (e.message || e); }
   };
-  const runSearch = () => {
-    if (!corpus) { $("results").textContent = "click Load corpus first"; return; }
-    const lines = search_corpus(corpus, $("q").value, 10);
-    if (!lines) { $("results").textContent = "no results"; return; }
-    $("results").innerHTML = lines.split("\n").map(r => {
+  const runSearch = async () => {
+    if (!sess) { $("results").textContent = "click Connect first"; return; }
+    $("results").textContent = "searching privately...";
+    const t0 = performance.now();
+    let lines;
+    try { lines = await privateSearch($("q").value); }
+    catch (e) {
+      if (!String(e.message || e).includes("exhausted")) { $("results").textContent = "error: " + (e.message || e); return; }
+      $("loadOut").textContent = "hint budget used up; " + await connect(true);   // fresh hints, then retry once
+      try { lines = await privateSearch($("q").value); } catch (e2) { $("results").textContent = "error: " + (e2.message || e2); return; }
+    }
+    const took = ((performance.now() - t0) / 1000).toFixed(2);
+    if (!lines.length) { $("results").textContent = `no results (${took} s)`; return; }
+    $("results").innerHTML = lines.map(r => {
       const [t, u, s] = r.split("\t");
       // href keeps the real .onion (wire address unchanged); the displayed host shows the .potato petname.
       return `<div class="res"><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`
            + `<div class="u">${esc(potato(u))}</div><div class="s">${esc(potato(s))}</div></div>`;
-    }).join("");
+    }).join("") + `<div class="u">${lines.length} result(s), ${took} s</div>`;
   };
   $("go").onclick = runSearch;
   $("q").addEventListener("keydown", e => { if (e.key === "Enter") runSearch(); });
-
-  $("conn").onclick = async () => {
-    $("connOut").textContent = "connecting...";
-    try {
-      const recs = new Uint8Array(await (await fetch(ep() + "/records")).arrayBuffer());
-      sess = new PirSession(recs, seed());        // downloads the record set once, preprocesses PIANO hints
-      $("connOut").textContent = "connected (hints preprocessed)";
-      $("pir").disabled = false;
-    } catch (e) { $("connOut").textContent = "error: " + (e.message || e); }
-  };
-
-  $("pir").onclick = async () => {
-    if (!sess) return;
-    try {
-      const idxWire = sess.begin($("idx").value | 0);         // index batch to send (the only thing that leaves)
-      const r = await fetch(ep() + "/answer", { method: "POST", body: idxWire });
-      if (!r.ok) { $("pirOut").textContent = "server " + r.status; return; }
-      const ans = new Uint8Array(await r.arrayBuffer());
-      $("pirOut").textContent = sess.finish(ans) || "(empty)";  // recover the record locally
-    } catch (e) { $("pirOut").textContent = "error: " + (e.message || e); }
-  };
 
   $("decoy").onclick = () =>
     $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value | 0)) || "(no terms)";

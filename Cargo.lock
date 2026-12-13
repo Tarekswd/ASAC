@@ -319,7 +319,6 @@ dependencies = [
  "asac-index",
  "asac-pir",
  "asac-rank",
- "blake3",
  "tantivy",
 ]
 

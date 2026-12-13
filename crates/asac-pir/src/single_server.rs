@@ -42,6 +42,21 @@ fn offset(key: &[u8; 32], eq_id: u64, chunk: usize, sqrt_n: usize) -> usize {
     (v % sqrt_n as u64) as usize
 }
 
+/// The `keep` replacement offsets of `chunk`, in a key-secret random order (a PRF-keyed Fisher-Yates over
+/// `0..s`). They must look random to the server: the replacement is the one index it sees in the target's chunk,
+/// so a fixed order (offset 0, 1, ...) would single that chunk out among the PRF-random offsets of the others.
+fn replacement_offsets(key: &[u8; 32], chunk: usize, s: usize, keep: usize) -> Vec<usize> {
+    let mut offs: Vec<usize> = (0..s).collect();
+    // Counter domain disjoint from Permutation's (that one uses a different key) and from offset() (16-byte input).
+    let mut ctr = (1u64 << 62) | ((chunk as u64) << 24);
+    for j in (1..s).rev() {
+        let r = (prng_u64(key, &mut ctr) % (j as u64 + 1)) as usize;
+        offs.swap(j, r);
+    }
+    offs.truncate(keep);
+    offs
+}
+
 /// Draw a pseudorandom u64 from `key` at counter `ctr` (BLAKE3 keyed hash), advancing `ctr`.
 fn prng_u64(key: &[u8; 32], ctr: &mut u64) -> u64 {
     let digest = blake3::keyed_hash(key, &ctr.to_le_bytes());
@@ -163,6 +178,19 @@ impl Params {
             replacements_per_chunk: s,
         }
     }
+
+    /// PIANO-sized hints: client state O(sqrt(n) log n) records instead of [`for_sqrt_n`](Self::for_sqrt_n)'s
+    /// O(n) (whose s backups + s replacements per chunk hold about two copies of the database). Each chunk then
+    /// serves `2*log2(n) + 4` queries before the pool is exhausted (queries return `None`; re-preprocess).
+    pub fn lean(s: usize) -> Self {
+        let n = (s * s).max(2);
+        let per_chunk = (2 * (usize::BITS - n.leading_zeros()) as usize + 4).min(s);
+        Self {
+            primaries: 8 * s,
+            backups_per_chunk: per_chunk,
+            replacements_per_chunk: per_chunk,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -194,6 +222,136 @@ pub struct ClientState {
     equations: Vec<Equation>,
     backups: Vec<Vec<Backup>>, // backups[chunk] -> backups with their hole in `chunk`
     replacements: Vec<Vec<Replacement>>,
+}
+
+impl ClientState {
+    /// sqrt(n) of the database these hints were built for (so n = sqrt_n^2).
+    pub fn sqrt_n(&self) -> usize {
+        self.sqrt_n
+    }
+
+    /// Serialize the hints (including which ones are consumed) so a client can store them and resume later.
+    /// The bytes are SECRET (they hold the client's offsets and parities): keep them on the client only. A
+    /// client must save after every [`query_begin`], or a crash could replay a consumed hint (a linkable query).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let s = self.sqrt_n;
+        let width = self.equations.first().map_or(0, |e| e.parity.len());
+        let mut out = b"PST1".to_vec();
+        let put = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
+        put(&mut out, s);
+        put(&mut out, width);
+        put(&mut out, self.equations.len());
+        for e in &self.equations {
+            e.offsets.iter().for_each(|&o| put(&mut out, o));
+            out.extend_from_slice(&e.parity);
+            out.push(e.consumed as u8);
+        }
+        for bs in &self.backups {
+            put(&mut out, bs.len());
+            for b in bs {
+                b.offsets.iter().for_each(|&o| put(&mut out, o));
+                out.extend_from_slice(&b.parity_without_hole);
+                out.push(b.consumed as u8);
+            }
+        }
+        for rs in &self.replacements {
+            put(&mut out, rs.len());
+            for r in rs {
+                put(&mut out, r.index);
+                out.extend_from_slice(&r.value);
+                out.push(r.consumed as u8);
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`to_bytes`](Self::to_bytes). `None` on any truncation or out-of-range value (stored bytes are
+    /// not trusted blindly: a corrupt cache must not panic a later query).
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        struct R<'a>(&'a [u8]);
+        impl R<'_> {
+            fn take(&mut self, k: usize) -> Option<&[u8]> {
+                if self.0.len() < k {
+                    return None;
+                }
+                let (a, b) = self.0.split_at(k);
+                self.0 = b;
+                Some(a)
+            }
+            fn u(&mut self) -> Option<usize> {
+                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
+            }
+            fn flag(&mut self) -> Option<bool> {
+                match self.take(1)?[0] {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                }
+            }
+            fn offsets(&mut self, s: usize) -> Option<Vec<usize>> {
+                (0..s).map(|_| self.u().filter(|&o| o < s)).collect()
+            }
+        }
+        let mut r = R(buf);
+        if r.take(4)? != b"PST1" {
+            return None;
+        }
+        let s = r.u()?;
+        let width = r.u()?;
+        if !(2..=1 << 16).contains(&s) {
+            return None;
+        }
+        let n_eq = r.u()?;
+        let mut equations = Vec::new();
+        for _ in 0..n_eq {
+            let offsets = r.offsets(s)?;
+            let parity = r.take(width)?.to_vec();
+            equations.push(Equation {
+                offsets,
+                parity,
+                consumed: r.flag()?,
+            });
+        }
+        let mut backups = Vec::with_capacity(s);
+        for _ in 0..s {
+            let k = r.u()?;
+            let mut bs = Vec::new();
+            for _ in 0..k {
+                let offsets = r.offsets(s)?;
+                let parity_without_hole = r.take(width)?.to_vec();
+                bs.push(Backup {
+                    offsets,
+                    parity_without_hole,
+                    consumed: r.flag()?,
+                });
+            }
+            backups.push(bs);
+        }
+        let mut replacements = Vec::with_capacity(s);
+        for c in 0..s {
+            let k = r.u()?;
+            let mut rs = Vec::new();
+            for _ in 0..k {
+                let index = r.u().filter(|&i| i / s == c)?; // must lie in its own chunk
+                let value = r.take(width)?.to_vec();
+                rs.push(Replacement {
+                    index,
+                    value,
+                    consumed: r.flag()?,
+                });
+            }
+            replacements.push(rs);
+        }
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(Self {
+            sqrt_n: s,
+            equations,
+            backups,
+            replacements,
+        })
+    }
 }
 
 /// Preprocess the database into client hints using `master_seed` for all randomness.
@@ -235,10 +393,11 @@ pub fn preprocess(db: &SingleServerDb, params: Params, master_seed: u64) -> Clie
         })
         .collect();
 
-    // Keep `replacements_per_chunk` distinct offsets per chunk (their values are known to the client).
+    // Keep `replacements_per_chunk` distinct, randomly chosen offsets per chunk (values known to the client).
     let replacements = (0..s)
         .map(|c| {
-            (0..params.replacements_per_chunk.min(s))
+            replacement_offsets(&key, c, s, params.replacements_per_chunk.min(s))
+                .into_iter()
                 .map(|off| Replacement {
                     index: c * s + off,
                     value: db.rows[c * s + off].clone(),
@@ -274,10 +433,21 @@ pub fn preprocess_streaming(
     master_seed: u64,
     records: impl Iterator<Item = Vec<u8>>,
 ) -> ClientState {
+    preprocess_streaming_keyed(n, width, params, derive_key(master_seed), records)
+}
+
+/// [`preprocess_streaming`] with a full 32-byte secret `key` (use this from a browser: a short seed could be
+/// brute-forced by the server to recompute the offsets).
+pub fn preprocess_streaming_keyed(
+    n: usize,
+    width: usize,
+    params: Params,
+    key: [u8; 32],
+    records: impl Iterator<Item = Vec<u8>>,
+) -> ClientState {
     let s = (n as f64).sqrt().round() as usize;
     assert_eq!(s * s, n, "record count must be a perfect square");
     assert!(s >= 2, "need sqrt(n) >= 2");
-    let key = derive_key(master_seed);
 
     let mut equations: Vec<Equation> = (0..params.primaries)
         .map(|k| Equation {
@@ -307,7 +477,8 @@ pub fn preprocess_streaming(
     let keep = params.replacements_per_chunk.min(s);
     let mut replacements: Vec<Vec<Replacement>> = (0..s)
         .map(|c| {
-            (0..keep)
+            replacement_offsets(&key, c, s, keep)
+                .into_iter()
                 .map(|off| Replacement {
                     index: c * s + off,
                     value: vec![0u8; width],
@@ -338,10 +509,8 @@ pub fn preprocess_streaming(
                 }
             }
         }
-        if o < keep {
-            if let Some(r) = replacements[c].iter_mut().find(|r| r.index == c * s + o) {
-                r.value = row;
-            }
+        if let Some(r) = replacements[c].iter_mut().find(|r| r.index == idx) {
+            r.value = row;
         }
         count += 1;
     }
@@ -705,5 +874,69 @@ mod tests {
         let mut want = format!("R-{q}").into_bytes();
         want.resize(got.len(), 0);
         assert_eq!(got, want);
+    }
+
+    // Regression: the index sent in the target's chunk (the replacement) must not be predictable. It used to be
+    // offset 0 on a chunk's first query, singling that chunk out. Over many keys it should be ~uniform.
+    #[test]
+    fn replacement_offset_in_target_chunk_is_not_fixed() {
+        let s = 8;
+        let d = db(s * s);
+        let mut zero = 0;
+        let trials = 400;
+        for seed in 0..trials {
+            let mut st = preprocess(&d, Params::for_sqrt_n(s), seed);
+            let i = 3 * s + 5; // chunk 3
+            let p = query_begin(&mut st, i).expect("budget");
+            if p.indices()[3].is_multiple_of(s) {
+                zero += 1;
+            }
+        }
+        // Uniform would give ~trials/s = 50; the old fixed order gave 400.
+        assert!(
+            zero < trials / 4,
+            "replacement offset 0 in {zero}/{trials} trials: predictable"
+        );
+    }
+
+    #[test]
+    fn state_bytes_roundtrip_and_resume() {
+        let n = 64;
+        let d = db(n);
+        let server = Server::new(&d);
+        let mut st = preprocess(&d, Params::lean(8), 9);
+        assert_eq!(query(&mut st, 10, &server), Some(want(10, d.width)));
+        let bytes = st.to_bytes();
+        let mut back = ClientState::from_bytes(&bytes).expect("decodes");
+        assert!(back == st, "roundtrip must be exact, consumed flags included");
+        for i in [11usize, 40, 63] {
+            assert_eq!(
+                query(&mut back, i, &server),
+                Some(want(i, d.width)),
+                "record {i} after resume"
+            );
+        }
+        assert!(
+            ClientState::from_bytes(&bytes[..bytes.len() - 1]).is_none(),
+            "truncated"
+        );
+        assert!(ClientState::from_bytes(b"nope").is_none());
+    }
+
+    #[test]
+    fn lean_params_shrink_state_and_still_answer() {
+        // Savings grow with n: per-chunk pool is 2*log2(n)+4 vs sqrt(n) (34 vs 128 here).
+        let n = 16384;
+        let d = db(n);
+        let server = Server::new(&d);
+        let full = preprocess(&d, Params::for_sqrt_n(128), 4).to_bytes().len();
+        let mut lean = preprocess(&d, Params::lean(128), 4);
+        assert!(
+            lean.to_bytes().len() * 2 < full,
+            "lean state should be well under half the full state"
+        );
+        for i in (0..n).step_by(547) {
+            assert_eq!(query(&mut lean, i, &server), Some(want(i, d.width)), "record {i}");
+        }
     }
 }

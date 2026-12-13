@@ -12,92 +12,270 @@
 //! Wire format (little-endian u32, shared with asac-pir-httpd): records = [n][ (len)(bytes) * n ];
 //! indices = [k][ idx * k ]; answer = raw bytes.
 
+use asac_pir::keyword;
 use asac_pir::single_server::{
-    preprocess, query_begin, query_finish, ClientState, Params, PendingQuery, Server, SingleServerDb,
+    preprocess, preprocess_streaming_keyed, query_begin, query_finish, ClientState, Params, PendingQuery,
+    Server, SingleServerDb,
 };
+use asac_pir::wire::encode_indices;
 use wasm_bindgen::prelude::*;
 
-/// A live private-search session against an `asac-pir-httpd` server. Build it from the server's `/records`
-/// response (this preprocesses the PIANO hints once); then per query call [`begin`](Self::begin) to get the
-/// index batch to POST to `/answer`, and [`finish`](Self::finish) with the server's reply to recover the
-/// record. The server never learns which record was fetched.
+/// Keyword fetches per search: constant, so the server cannot count the query's terms. Extra terms are dropped
+/// (shortcut: raise it, at one more PIR round per search, if 3-term AND is too narrow).
+const TERMS_PER_SEARCH: usize = 3;
+/// Upper bound on document fetches per search; the actual count is `min(this, sqrt(n_docs))`, a corpus constant.
+const MAX_FETCHES: usize = 10;
+
+/// Private keyword search against an ASAC server's two PIR tables (`/records` documents, `/kw/records` keyword
+/// buckets). Each search is exactly [`TERMS_PER_SEARCH`] keyword fetches and `fetches()` document fetches,
+/// whatever the query, and every fetch is a PIANO query, so the server learns neither the terms nor the results.
+///
+/// Scaling: setup streams each table once into `Params::lean` hints (no in-memory copy of the database is built),
+/// and [`export_state`](Self::export_state) lets the page cache the hints so later visits skip the download while
+/// `/version` is unchanged.
 #[wasm_bindgen]
-pub struct PirSession {
-    state: ClientState, // sublinear hints; the DB itself is dropped after preprocessing
-    pending: Option<PendingQuery>,
+pub struct KeywordSession {
+    docs: ClientState,
+    kw: ClientState,
+    version: String,
+    pending: Option<Pending>,
+    terms: Vec<String>,              // this search's real terms (at most TERMS_PER_SEARCH)
+    postings: Vec<Option<Vec<u32>>>, // one per real (non-dummy) term this search
+    plan: Vec<usize>,                // document indices to fetch this search, real ones first
+    real: usize,
+}
+
+enum Pending {
+    Kw(PendingQuery, Option<[u8; keyword::FP_LEN]>), // fingerprint None = dummy slot
+    Doc(PendingQuery, bool),                         // true = real result
 }
 
 #[wasm_bindgen]
-impl PirSession {
-    /// Build from the `/records` wire bytes and a `seed` (pass fresh entropy from `crypto.getRandomValues`).
-    /// Errors if the record set is malformed or its count is not a perfect square >= 4 (asac-pir's requirement).
+impl KeywordSession {
+    /// Build from the two tables' wire bytes, 64 bytes of fresh secret entropy (`crypto.getRandomValues`), and
+    /// the server's `/version` tag.
     #[wasm_bindgen(constructor)]
-    pub fn new(records_wire: &[u8], seed: u32) -> Result<PirSession, JsValue> {
-        let records = decode_records(records_wire).ok_or_else(|| JsValue::from_str("malformed /records"))?;
-        let n = records.len();
-        let s = (n as f64).sqrt() as usize;
-        if s < 2 || s * s != n {
-            return Err(JsValue::from_str("record count must be a perfect square >= 4"));
+    pub fn new(
+        docs_wire: &[u8],
+        kw_wire: &[u8],
+        secret: &[u8],
+        version: String,
+    ) -> Result<KeywordSession, String> {
+        if secret.len() != 64 {
+            return Err("secret must be 64 random bytes".to_string());
         }
-        let db = SingleServerDb::from_records(&records);
-        let state = preprocess(&db, Params::for_sqrt_n(s), seed as u64);
-        Ok(PirSession { state, pending: None })
+        let docs = stream_hints(docs_wire, secret[..32].try_into().unwrap())?;
+        let kw = stream_hints(kw_wire, secret[32..].try_into().unwrap())?;
+        Ok(Self::from_parts(docs, kw, version))
     }
 
-    /// Start a private fetch of record `i`: returns the index batch to POST to `/answer`. The server sees one
-    /// index per chunk and cannot tell which record is wanted. Errors if the hint budget is exhausted
-    /// (make a new session to re-preprocess).
-    pub fn begin(&mut self, i: u32) -> Result<Vec<u8>, JsValue> {
-        let p = query_begin(&mut self.state, i as usize)
-            .ok_or_else(|| JsValue::from_str("hint budget exhausted; create a new session"))?;
+    /// Restore a session saved by [`export_state`](Self::export_state).
+    pub fn restore(saved: &[u8]) -> Result<KeywordSession, String> {
+        let bad = || "corrupt saved session".to_string();
+        let mut parts = split_frames(saved).ok_or_else(bad)?.into_iter();
+        let (Some(v), Some(d), Some(k), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(bad());
+        };
+        let version = String::from_utf8(v.to_vec()).map_err(|_| bad())?;
+        let docs = ClientState::from_bytes(d).ok_or_else(bad)?;
+        let kw = ClientState::from_bytes(k).ok_or_else(bad)?;
+        Ok(Self::from_parts(docs, kw, version))
+    }
+
+    /// The SECRET hint state, to store on this device only. Save it after every `*_begin` call (before sending),
+    /// so a closed tab can never replay a consumed hint.
+    pub fn export_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in [
+            self.version.as_bytes(),
+            &self.docs.to_bytes(),
+            &self.kw.to_bytes(),
+        ] {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    /// The `/version` tag these hints were built for.
+    pub fn version(&self) -> String {
+        self.version.clone()
+    }
+
+    /// Start a search: tokenizes `query` (same rules as the server) into up to [`TERMS_PER_SEARCH`] terms. Then
+    /// call `kw_begin`/`kw_finish` exactly `TERMS_PER_SEARCH` times (slots 0..), then `plan_docs`, then
+    /// `doc_begin`/`doc_finish` for each planned fetch.
+    pub fn start(&mut self, query: &str) -> u32 {
+        let mut t = keyword::terms(query);
+        t.truncate(TERMS_PER_SEARCH);
+        self.postings.clear();
+        self.plan.clear();
+        self.real = 0;
+        self.pending = None;
+        self.terms = t;
+        TERMS_PER_SEARCH as u32
+    }
+
+    /// Index batch for keyword slot `slot` (POST it to `/kw/answer`). Slots past the query's terms fetch a random
+    /// bucket chosen from `rnd` (pass `crypto.getRandomValues`) so the fetch count never depends on the query.
+    pub fn kw_begin(&mut self, slot: u32, rnd: u32) -> Result<Vec<u8>, String> {
+        let n = self.kw.sqrt_n().pow(2);
+        let (bucket, fp) = match self.terms.get(slot as usize) {
+            Some(t) => {
+                let (b, fp) = keyword::locate(t, n);
+                (b, Some(fp))
+            }
+            None => (rnd as usize % n, None),
+        };
+        let p = query_begin(&mut self.kw, bucket).ok_or_else(exhausted)?;
         let wire = encode_indices(p.indices());
-        self.pending = Some(p);
+        self.pending = Some(Pending::Kw(p, fp));
         Ok(wire)
     }
 
-    /// Finish the fetch with the server's `/answer` reply (raw XOR bytes): recover and return the record text.
-    /// Errors if [`begin`](Self::begin) was not called first.
-    pub fn finish(&mut self, answer: &[u8]) -> Result<String, JsValue> {
-        let p = self
-            .pending
-            .take()
-            .ok_or_else(|| JsValue::from_str("no pending query; call begin() first"))?;
-        let rec = query_finish(&mut self.state, p, answer);
-        Ok(String::from_utf8_lossy(&rec).trim_end_matches('\u{0}').to_string())
+    /// Finish a keyword fetch with the server's `/kw/answer` reply.
+    pub fn kw_finish(&mut self, answer: &[u8]) -> Result<(), String> {
+        let Some(Pending::Kw(p, fp)) = self.pending.take() else {
+            return Err("no pending keyword fetch".to_string());
+        };
+        let bucket = query_finish(&mut self.kw, p, answer);
+        if let Some(fp) = fp {
+            self.postings.push(keyword::find(&bucket, &fp));
+        }
+        Ok(())
+    }
+
+    /// Plan this search's document fetches; returns how many (`doc_begin` takes 0..that). Real matches (documents
+    /// in every term's posting list, in the first term's order) come first, padded with random distinct dummies.
+    pub fn plan_docs(&mut self, rnd: u32) -> u32 {
+        let n = self.docs.sqrt_n().pow(2);
+        let k = self.fetches() as usize;
+        let mut real: Vec<usize> = match self.postings.split_first() {
+            Some((Some(first), rest)) if !self.terms.is_empty() => first
+                .iter()
+                .filter(|d| rest.iter().all(|p| p.as_ref().is_some_and(|p| p.contains(d))))
+                .map(|&d| d as usize)
+                .filter(|&d| d < n)
+                .collect(),
+            _ => Vec::new(),
+        };
+        real.dedup();
+        real.truncate(k);
+        self.real = real.len();
+        // Step sqrt(n)+1 (coprime to n = sqrt(n)^2, so it visits every index): consecutive dummies land in
+        // different chunks and spread the per-chunk hint budget instead of draining one chunk.
+        let step = self.docs.sqrt_n() + 1;
+        let mut i = rnd as usize % n;
+        while real.len() < k {
+            if !real.contains(&i) {
+                real.push(i);
+            }
+            i = (i + step) % n;
+        }
+        self.plan = real;
+        k as u32
+    }
+
+    /// Document fetches per search (a corpus constant, never query-dependent).
+    pub fn fetches(&self) -> u32 {
+        MAX_FETCHES.min(self.docs.sqrt_n()) as u32
+    }
+
+    /// Index batch for planned fetch `j` (POST it to `/answer`).
+    pub fn doc_begin(&mut self, j: u32) -> Result<Vec<u8>, String> {
+        let j = j as usize;
+        let &i = self
+            .plan
+            .get(j)
+            .ok_or_else(|| "call plan_docs first".to_string())?;
+        let p = query_begin(&mut self.docs, i).ok_or_else(exhausted)?;
+        let wire = encode_indices(p.indices());
+        self.pending = Some(Pending::Doc(p, j < self.real));
+        Ok(wire)
+    }
+
+    /// Finish a document fetch: returns `"title\turl\tsnippet"` for a real result, `""` for a dummy.
+    pub fn doc_finish(&mut self, answer: &[u8]) -> Result<String, String> {
+        let Some(Pending::Doc(p, real)) = self.pending.take() else {
+            return Err("no pending document fetch".to_string());
+        };
+        let rec = query_finish(&mut self.docs, p, answer);
+        if !real {
+            return Ok(String::new());
+        }
+        let s = String::from_utf8_lossy(&rec);
+        let mut parts = s.trim_end_matches('\u{0}').splitn(3, '\t');
+        let (t, u, x) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        let snip: String = x.chars().take(180).collect();
+        Ok(format!("{}\t{}\t{}", oneline(t), oneline(u), oneline(&snip)))
     }
 }
 
-/// Decode `/records` wire bytes [n][ (len)(bytes) * n ] into the record set. `None` if truncated.
-fn decode_records(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
-    if buf.len() < 4 {
-        return None;
+impl KeywordSession {
+    fn from_parts(docs: ClientState, kw: ClientState, version: String) -> Self {
+        Self {
+            docs,
+            kw,
+            version,
+            pending: None,
+            postings: Vec::new(),
+            plan: Vec::new(),
+            real: 0,
+            terms: Vec::new(),
+        }
     }
-    let n = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+}
+
+fn exhausted() -> String {
+    "hint budget exhausted; rebuild the session".to_string()
+}
+
+/// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
+/// each record in. No `SingleServerDb` (a padded copy of the whole table) is ever built.
+fn stream_hints(wire: &[u8], key: [u8; 32]) -> Result<ClientState, String> {
+    let frames = split_frames_counted(wire).ok_or_else(|| "malformed table".to_string())?;
+    let n = frames.len();
+    let s = (n as f64).sqrt() as usize;
+    if s < 2 || s * s != n {
+        return Err("record count must be a perfect square >= 4".to_string());
+    }
+    let width = frames.iter().map(|f| f.len()).max().unwrap_or(0);
+    Ok(preprocess_streaming_keyed(
+        n,
+        width,
+        Params::lean(s),
+        key,
+        frames.into_iter().map(<[u8]>::to_vec),
+    ))
+}
+
+/// Split `[n][(len)(bytes) * n]` into borrowed record slices (no copies). `None` if truncated or trailing bytes.
+fn split_frames_counted(buf: &[u8]) -> Option<Vec<&[u8]>> {
+    let n = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?) as usize;
+    let mut out = Vec::with_capacity(n.min(buf.len() / 4));
     let mut off = 4;
-    let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        if off + 4 > buf.len() {
-            return None;
-        }
-        let len = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as usize;
-        off += 4;
-        if off + len > buf.len() {
-            return None;
-        }
-        out.push(buf[off..off + len].to_vec());
-        off += len;
+        let len = u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?) as usize;
+        out.push(buf.get(off + 4..off + 4 + len)?);
+        off += 4 + len;
+    }
+    (off == buf.len()).then_some(out)
+}
+
+/// Split `[(len)(bytes)]*` (no count prefix) into slices: the saved-session framing.
+fn split_frames(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let len = u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?) as usize;
+        out.push(buf.get(4..4 + len)?);
+        buf = &buf[4 + len..];
     }
     Some(out)
-}
-
-/// Encode an index batch as [k][ idx * k ], little-endian (matches asac-pir-httpd's decoder).
-fn encode_indices(idx: &[usize]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + idx.len() * 4);
-    out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
-    for &i in idx {
-        out.extend_from_slice(&(i as u32).to_le_bytes());
-    }
-    out
 }
 
 /// Self-contained PIR demo (no server): build a tiny DB from newline-separated `records` and privately fetch
@@ -119,7 +297,9 @@ pub fn pir_fetch(records: &str, want_index: u32, seed: u32) -> String {
     let mut state = preprocess(&db, Params::for_sqrt_n(s.max(1)), seed as u64);
     let server = Server::new(&db);
     match asac_pir::single_server::query(&mut state, i, &server) {
-        Some(bytes) => String::from_utf8_lossy(&bytes).trim_end_matches('\u{0}').to_string(),
+        Some(bytes) => String::from_utf8_lossy(&bytes)
+            .trim_end_matches('\u{0}')
+            .to_string(),
         None => String::new(),
     }
 }
@@ -144,48 +324,16 @@ pub fn cover_delay_secs(rate: f64, seed: u32) -> f64 {
     sched.next_delay()
 }
 
-/// Private term search over the record set. Trivial-PIR model: the browser already downloaded the full (small)
-/// corpus via `/records`, so the search runs entirely in the browser and the server never sees the query.
-/// Records are `"title\turl\ttext"`; returns up to `max_results` lines of `"title\turl\tsnippet"` for records
-/// matching ALL whitespace-separated query terms (case-insensitive). Keyword-PIR is the sublinear-bandwidth
-/// upgrade for corpora too large to download.
-#[wasm_bindgen]
-pub fn search_corpus(records_wire: &[u8], query: &str, max_results: u32) -> String {
-    let Some(records) = decode_records(records_wire) else {
-        return String::new();
-    };
-    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
-    if terms.is_empty() {
-        return String::new();
-    }
-    let cap = max_results.max(1) as usize;
-    let mut out: Vec<String> = Vec::new();
-    for rec in &records {
-        let s = String::from_utf8_lossy(rec);
-        let s = s.trim_end_matches('\u{0}');
-        if s.is_empty() {
-            continue;
-        }
-        let mut parts = s.splitn(3, '\t');
-        let title = parts.next().unwrap_or("");
-        let url = parts.next().unwrap_or("");
-        let text = parts.next().unwrap_or("");
-        let hay = format!("{title} {text}").to_lowercase();
-        if terms.iter().all(|t| hay.contains(t.as_str())) {
-            let snip: String = text.chars().take(180).collect();
-            out.push(format!("{}\t{}\t{}", oneline(title), oneline(url), oneline(&snip)));
-            if out.len() >= cap {
-                break;
-            }
-        }
-    }
-    out.join("\n")
-}
-
 /// Collapse tabs/newlines to spaces so each result field stays on the one-line `\t`/`\n` wire the UI splits on.
 fn oneline(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .to_string()
@@ -194,40 +342,80 @@ fn oneline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asac_pir::wire::{decode_indices, encode_records};
 
-    #[test]
-    fn records_wire_roundtrips() {
-        let recs = vec![b"ab".to_vec(), b"".to_vec(), b"xyz!".to_vec()];
-        // encode in the server's format, then decode here
-        let mut wire = (recs.len() as u32).to_le_bytes().to_vec();
-        for r in &recs {
-            wire.extend_from_slice(&(r.len() as u32).to_le_bytes());
-            wire.extend_from_slice(r);
+    fn table(recs: &[&str]) -> Vec<Vec<u8>> {
+        recs.iter().map(|r| r.as_bytes().to_vec()).collect()
+    }
+
+    // Run one search end to end against in-process servers, through the same wire bytes the page sends.
+    fn search(sess: &mut KeywordSession, q: &str, docs: &[Vec<u8>], kw: &[Vec<u8>]) -> (Vec<String>, usize) {
+        let (ddb, kdb) = (
+            SingleServerDb::from_records(docs),
+            SingleServerDb::from_records(kw),
+        );
+        let mut sent = 0;
+        for slot in 0..sess.start(q) {
+            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31).unwrap(); // page passes crypto randomness
+            let ans = Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap());
+            sess.kw_finish(&ans).unwrap();
+            sent += 1;
         }
-        assert_eq!(decode_records(&wire), Some(recs));
-        assert_eq!(decode_records(&[1, 0, 0]), None); // truncated
+        let mut out = Vec::new();
+        for j in 0..sess.plan_docs(3) {
+            let b = sess.doc_begin(j).unwrap();
+            let ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
+            let r = sess.doc_finish(&ans).unwrap();
+            if !r.is_empty() {
+                out.push(r);
+            }
+            sent += 1;
+        }
+        (out, sent)
     }
 
     #[test]
-    fn indices_wire_shape() {
-        assert_eq!(encode_indices(&[3, 9]), vec![2, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0]);
+    fn keyword_search_end_to_end_constant_shape_and_resume() {
+        let mut docs = table(&[
+            "Tor History\thttps://tp.org/history\tonion routing began in the 1990s",
+            "Apple Pie\thttps://food.example/pie\tbutter sugar apples",
+            "Mixnets\thttps://mix.example\tsphinx packets and onion layers",
+        ]);
+        docs.resize(256, Vec::new()); // s=16: 16 spare hints per chunk (n=16 runs out after ~1 search)
+        let kw = keyword::table_from_records(&docs);
+        let ver = keyword::corpus_version(&docs, &kw);
+        let mut sess = KeywordSession::new(
+            &encode_records(&docs),
+            &encode_records(&kw),
+            &[9u8; 64],
+            ver.clone(),
+        )
+        .unwrap();
+
+        let (hits, n1) = search(&mut sess, "Onion", &docs, &kw);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits[0].starts_with("Tor History\thttps://tp.org/history\t"));
+        let (hits, n2) = search(&mut sess, "onion routing", &docs, &kw);
+        assert_eq!(hits.len(), 1, "AND of both terms");
+        let (hits, n3) = search(&mut sess, "zebra", &docs, &kw);
+        assert!(hits.is_empty());
+        assert!(
+            n1 == n2 && n2 == n3,
+            "fetch count must not depend on the query: {n1} {n2} {n3}"
+        );
+
+        // Save, restore, keep searching with the same (partly consumed) hints.
+        let mut back = KeywordSession::restore(&sess.export_state()).unwrap();
+        assert_eq!(back.version(), ver);
+        let (hits, _) = search(&mut back, "butter", &docs, &kw);
+        assert_eq!(hits.len(), 1);
+        assert!(KeywordSession::restore(b"junk").is_err());
     }
 
     #[test]
-    fn search_corpus_matches_all_terms() {
-        let recs = vec![
-            b"Tor History\thttps://tp.org/history\tonion routing began in the 1990s".to_vec(),
-            b"Apple Pie\thttps://food.example/pie\tbutter sugar apples".to_vec(),
-        ];
-        let mut wire = (recs.len() as u32).to_le_bytes().to_vec();
-        for r in &recs {
-            wire.extend_from_slice(&(r.len() as u32).to_le_bytes());
-            wire.extend_from_slice(r);
-        }
-        let res = search_corpus(&wire, "onion routing", 10);
-        assert!(res.contains("Tor History") && res.contains("tp.org/history"), "got: {res}");
-        assert!(!res.contains("Apple Pie"), "non-matching record must be excluded");
-        assert_eq!(search_corpus(&wire, "zzz", 10), ""); // no match
-        assert_eq!(search_corpus(&wire, "", 10), ""); // empty query
+    fn rejects_short_secret_and_bad_tables() {
+        let docs = encode_records(&table(&["a", "b", "c", "d"]));
+        assert!(KeywordSession::new(&docs, &docs, &[0u8; 4], String::new()).is_err());
+        assert!(KeywordSession::new(&docs[..5], &docs, &[0u8; 64], String::new()).is_err());
     }
 }
