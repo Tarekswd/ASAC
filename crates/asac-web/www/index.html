@@ -30,8 +30,11 @@ private index batches, the server XORs records without learning which, and resul
   index batches (3 keyword + a constant number of documents), so the server learns neither your terms nor your
   results. Start a server first (<code>asac-pir-httpd</code>, or <code>asac-server</code> over Tor via
   <code>asac-tor-bridge</code>).</p>
+  <p><b>On this device:</b> the cached hints record which hints your searches used, so someone with access to this
+  browser profile may be able to infer past searches. Press <i>Forget this device</i> when done, or use a browser
+  that clears site data on close.</p>
   <p>Endpoint: <input id="sep" value="http://127.0.0.1:8099" style="width:16rem">
-     <button id="load">Connect</button> <span id="loadOut"></span></p>
+     <button id="load">Connect</button> <button id="forget">Forget this device</button> <span id="loadOut"></span></p>
   <p><input id="q" placeholder="search terms&hellip;" style="width:22rem" disabled>
      <button id="go" disabled>Search</button></p>
   <div id="results" class="out"></div>
@@ -121,6 +124,15 @@ metadata</textarea>
     await saveHints();
     return out;
   }
+
+  // Wipe the whole cache (every endpoint's hints) and the in-memory session.
+  $("forget").onclick = () => {
+    sess = null; $("q").disabled = true; $("go").disabled = true; $("results").textContent = "";
+    const del = indexedDB.deleteDatabase("asac");
+    del.onsuccess = () => { $("loadOut").textContent = "hint cache deleted from this device"; };
+    del.onerror = () => { $("loadOut").textContent = "could not delete the hint cache: " + del.error; };
+    del.onblocked = () => { $("loadOut").textContent = "close other ASAC tabs to finish deleting the cache"; };
+  };
 
   $("load").onclick = async () => {
     $("loadOut").textContent = "connecting...";

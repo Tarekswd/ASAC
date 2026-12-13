@@ -13,7 +13,7 @@ people running the service and the network in between. In concrete terms:
 |---|----------|--------------|-----------|
 | P1 | **Query content privacy** — the server never learns which records you fetched or which term you searched | The ASAC operator, a compromised server | PIANO single-server PIR; trivial-PIR (whole-corpus download, search runs in your browser) |
 | P2 | **Network anonymity** — the server never learns your IP | Operator, ISP, local network | Tor v3 onion service; the browser reaches it through Tor (bridge or Tor Browser) |
-| P3 | **No query logs** — nothing about a query is written down server-side | Later subpoena, server seizure | Policy ([PRIVACY.md](PRIVACY.md)) plus code: the PIR server and onion front log no per-request data |
+| P3 | **No query logs** — nothing about a query is written down server-side | Later subpoena, server seizure | Policy ([PRIVACY.md](PRIVACY.md)) plus code: no server logs query text, paths, bodies or addresses; failed/shed requests print one content-free line (audit 2026-12-13) |
 | P4 | **Timing / volume hiding** — an observer cannot tell real queries from idle time | Network observer watching your link | Poisson cover traffic over the Nym mixnet (works live in a test, 2026-12-13; not yet in the product) |
 | P5 | **Pseudonymous publishing** — authors are known only by a signing key, never by identity | Readers, the operator | asac-board: ed25519-signed posts under a self-chosen handle, submitted over Tor |
 
@@ -89,8 +89,9 @@ Ordered by how much it blocks an honest "private" claim:
    corpus version (inherent to PIANO), and small corpora exhaust hints after a few searches (auto-rebuild).
    Two PIANO leaks were found and fixed on the way: PIR-SECURITY O7 (replacement order) and O8 (32-bit seed).
 7. **Board handle squatting** — handles are not unique; readers must check the key fingerprint.
-8. **Stale docs** — [PRIVACY.md](PRIVACY.md) predates the board (which stores posts by design) and the
-   onion front; update it to point here.
+8. **Stale docs — done 2026-12-13.** [PRIVACY.md](PRIVACY.md) re-audited against all serving components (board,
+   onion front, PIR server, Nym service, browser cache), split into PIR vs plain-HTML guarantees, and the web
+   client got a *Forget this device* button (the cached hints can reveal past searches to someone with the profile).
 9. **Legal gate (Phase 3)** — partner organization and counsel still open; external review pending
    before continuing.
 

@@ -1,45 +1,78 @@
-# ASAC query-privacy policy (v1: no logs)
+# ASAC privacy policy: what each component records
 
-> Updated 2026-12-13: for the full privacy definition (P1-P5), non-goals and current status, see
-> [STATUS.md](STATUS.md). asac-board stores submitted posts by design (they are public); this
-> no-log policy covers search queries.
+> Audited against the code on 2026-12-13. The privacy goals (P1-P5), threat model and open work are in
+> [STATUS.md](STATUS.md). Every claim below points at the code that makes it true; if the code changes, this
+> file must change with it.
 
-This documents the **no-query-log policy** that PLAN.md 4.3 #6 requires for ASAC v1, verified by code review,
-so it can be published. It is the table-stakes guarantee; the by-construction flagship (PIR + mixnet, PLAN 4.4)
-is separate and still in progress.
+## The policy in one paragraph
 
-## The policy
+**ASAC writes down nothing about what anyone searched.** No search term, request path, request body, result,
+client address or per-user identifier is logged or stored by any ASAC server. The only things written to disk
+are the crawled public index and, on the board, the posts people submit for publication. Servers print
+operational lines to their console (startup, crawl progress, shutdown) and one fixed, content-free line when a
+request fails, times out or is shed under load.
 
-**ASAC keeps no record of what anyone searched.** No per-query logs, on disk or in memory. The server reads a
-request, runs the search, returns the HTML page, and keeps nothing tied to the query. Only non-query-specific,
-aggregate information may exist (e.g. a total request counter), never the query text, never per-query rows.
+## Two search modes, two different guarantees
 
-## Where this is enforced (code review, 2026-10-30)
+| Mode | Route | What the server sees | Guarantee |
+| --- | --- | --- | --- |
+| **Keyword PIR** (web client) | `/kw/answer`, `/answer` | Fixed-size index batches; not which term or document | **By construction** (PIANO PIR), prototype, not yet externally reviewed (STATUS P1) |
+| **Plain HTML search** | `/?q=...` | The query text, in memory, while it builds the page | **By policy only**: the query is not logged or stored (see below), but the server process does see it |
 
-Audited the serving path — `asac-server`, `asac-site`, `asac-index`, `asac-frontend`:
+Use the keyword-PIR client when the server must not learn the query.
 
-- **`asac-site` / `asac-frontend`**: no logging, no file writes, no persistence of any kind. They turn a query
-  into HTML and return it. [verified: no `println`/`eprintln`/`tracing`/`File`/`OpenOptions` in either crate,
-  grep 2026-10-30]
-- **`asac-index`**: persists only **crawled documents** (title/url/body/links), never queries. Search builds a
-  transient searcher and returns results. An **unparseable query returns empty results, not an error**
-  ([`AsacReader::search`](../crates/asac-index/src/lib.rs)), so the serving path has no query-derived error to
-  log.
-- **`asac-server`**: logs only operational lines (bootstrap progress, crawled page count, the `.onion`
-  address, shutdown). The request path logs **nothing** on success. On failure it logs a fixed string
-  (`accept failed` / `request failed: search failed`); the underlying error — which could echo the query — is
-  **discarded before logging** ([`serve_one`](../crates/asac-server/src/main.rs)). The requested target/query
-  is never logged.
+## Server side, per component
 
-`asac-demo` is a local developer CLI (not the onion service) and does print the query it was given to its own
-terminal; that is the operator's local tool, outside the served-service policy.
+- **`asac-server`** (onion search service, [main.rs](../crates/asac-server/src/main.rs)): keeps no query.
+  Search errors are replaced by the fixed text `search failed` before anything is printed (line 350). On a
+  failed, timed-out or shed request it prints one line: `request failed: <I/O error>`, `request timed out`,
+  `accept failed: <error>` or `at capacity ... shedding a request` (lines 293, 304-310). These carry no path,
+  query, body or address. If the operator runs it under a service manager, that manager may add a timestamp to
+  each such line, so the operator can see *when* requests failed, never *what* they asked.
+- **`asac-pir-httpd`** (local PIR server): prints one startup line and nothing per request
+  ([main.rs](../crates/asac-pir-httpd/src/main.rs) line 171).
+- **`asac-onion-front`** (onion reverse proxy): forwards bytes without parsing them. It prints one content-free
+  line per shed or failed connection (rate limit, capacity, `proxy: <I/O error>`, timeout;
+  [main.rs](../crates/asac-onion-front/src/main.rs) lines 138-150). Its rate limit is a single global
+  counter: it holds no per-client state.
+- **`asac-mix-nym` search service**: answers each packet over a single-use anonymous reply (SURB) and prints
+  nothing per packet; it keeps only aggregate counters (real / cover / received / replied) in memory
+  ([search.rs](../crates/asac-mix-nym/src/search.rs)). Test-only today (STATUS P4).
+- **`asac-site`, `asac-frontend`, `asac-index`**: no logging and no writes of query data. `asac-index`
+  persists only crawled documents; an unparseable query returns empty results rather than an error.
+- **No component sees a client IP address.** Onion services receive no client address, and the board and the
+  local servers bind to `127.0.0.1` behind the onion front.
 
-## Honest limits
+## The board stores posts, by design
 
-- This covers **query content at the ASAC service**. It does **not** hide, by itself, the metadata of *that*
-  or *when* a user connected — a user's Tor guard sees an encrypted connection. Defeating a global passive
-  observer is the job of the mixnet/cover-traffic layer in PLAN 4.4, not of this policy.
-- It is a **property of this code, not a promise about a deployment.** An operator who patches in logging, or
-  runs a modified build, breaks it. The guarantee is "the published build keeps no query logs," which is why
-  the flagship (PIR) aims to make profiling impossible *by construction* rather than by policy.
-- The persistent index directory holds crawled public content, not user queries.
+`asac-board` ([lib.rs](../crates/asac-board/src/lib.rs), [main.rs](../crates/asac-board/src/main.rs)) is a
+publishing tool, so it does store data. Exactly what:
+
+- Each accepted post is stored as signed: **handle, public key, `time`, title, body, signature** (lib.rs lines
+  19-25). Nothing else: no address, no request headers, no server-side timestamp.
+- `time` is chosen and signed by the author and is shown publicly. Authors who do not want to reveal when they
+  wrote a post should put a coarse value in it.
+- Posts wait in a pending queue on disk until the operator approves them; approved posts are public. **There is
+  no reject command yet**, so a post that is never approved stays in the pending file until the operator
+  deletes it by hand. Posts blocked by the content filter are not stored.
+- Handles are not unique; the public-key fingerprint is the real identity (STATUS item 7).
+
+## Client side: the user's own device
+
+- **The web client caches secret PIR hints in the browser (IndexedDB),** keyed by server address, so it does not
+  re-download the tables on every visit. That state records which hints were used and how they were refreshed,
+  so **someone who gets the browser profile may be able to infer past searches** and which ASAC server was used.
+  The page has a **Forget this device** button that deletes the cache; a browser that clears site data on close
+  (for example Tor Browser) also removes it.
+- `asac-tor-bridge` runs on the user's machine and prints connection errors to the user's own terminal only.
+- `asac-demo` is a developer CLI that prints the query it was given to its own terminal; it is not a service.
+
+## Limits
+
+- **This is a property of the published code, not a promise about any deployment.** An operator who patches in
+  logging, or runs a modified build, breaks it. The PIR mode is the answer to that: it removes the query from
+  the server's view instead of asking the operator not to look.
+- **Timing and volume are not hidden in the product yet.** A network observer can see *that* and *when* a user
+  talks to ASAC; the Nym cover-traffic layer that hides this works in a live test but is not shipped (STATUS P4).
+- **PIR is a prototype.** Two leaks (O7, O8) were found and fixed in our own review; an external cryptographic
+  review is still pending ([PIR-SECURITY.md](PIR-SECURITY.md)).
