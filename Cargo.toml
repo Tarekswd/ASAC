@@ -31,7 +31,7 @@ members = [
 # blake3 >=1.7,<1.8.4, which conflicts with asac-pir's pinned `blake3 = "=1.8.7"`. A shared workspace lockfile
 # can't satisfy both, so the Nym crate resolves its own lockfile. Build it with:
 #   cargo build --manifest-path crates/asac-mix-nym/Cargo.toml
-exclude = ["crates/asac-mix-nym", "crates/asac-web", "crates/asac-desktop"]
+exclude = ["crates/asac-mix-nym", "crates/asac-web", "crates/asac-desktop", "vendor"]
 
 [workspace.package]
 edition = "2021"
@@ -43,3 +43,7 @@ rust-version = "1.92"
 # it workspace-wide so that stays true; each member opts in with `[lints] workspace = true`.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[patch.crates-io]
+# Windows: Arti bootstrap hangs in saturating-time 0.5.0 (see vendor/README.md).
+saturating-time = { path = "vendor/saturating-time-0.5.0" }

@@ -91,9 +91,10 @@ Ordered by how much it blocks an honest "private" claim:
 4. **Live Tor runs — mostly done 2026-12-13** (Linux/WSL, real Tor network; see RUN-LIVE.md). Board, rate limit,
    `--auth` and PIR over Tor pass. Open: `--features pow` was compiled in and ran, but PoW never visibly engaged
    (not observable at this load); the wasm keyword-PIR client ran through `asac-tor-bridge` over Tor (item 6).
-   Found and fixed on the way: onion-front panicked at startup (no rustls CryptoProvider). On this Windows PC Arti
-   stalls at "fetching a consensus" with high CPU (asac-server too), while the same code bootstraps in seconds in
-   WSL; suspected local security software, not ASAC code.
+   Found and fixed on the way: onion-front panicked at startup (no rustls CryptoProvider). On Windows Arti hung at "fetching a consensus"
+   with one core busy (any toolchain, fresh cache, with or without 360). Cause: an infinite loop in the
+   `saturating-time` crate on Windows' 100 ns clock (Arti issues #2678, #2726, still open). Fixed by a patched copy
+   in `vendor/` (2026-12-21): asac-server on Windows (MSVC) now bootstraps in 9 s, crawls and publishes its onion.
 5. **`--auth` client keys — done 2026-12-13.** `asac-onion-front client-key <name> <dir> [<onion>]` writes the
    public `.auth` file and prints the client secret (tested against RFC 7748 and Arti's own parser). Caveat from
    Arti: deleting a `.auth` file does not reliably revoke a client; see [RUN-LIVE.md](RUN-LIVE.md).
