@@ -77,13 +77,17 @@ Ordered by how much it blocks an honest "private" claim:
 2. **Potato routing layer is designed, not built.** `crates/potato` is a Phase 0 smoke binary
    (bootstrap Tor, fetch one page); `potato-policy` holds only data types; there is no CGO, Conflux,
    Vegas, post-quantum handshake or vanguard code. The README previously overstated this.
-3. **P4 in the product over Nym (2026-12-21).** `asac-nym service` serves asac-server's own PIR tables (downloaded
-   over Tor, reloaded when `/version` changes) at a persistent Nym address; `asac-nym proxy` is the web client's
-   127.0.0.1 endpoint: `/answer` and `/kw/answer` ride a constant Poisson stream of same-size packets (real or
-   cover, 12 SURBs each), everything else is relayed. Live run (WSL, real Tor + Nym): keyword "tor" -> 16 ids in
-   1.2 s, 3 documents in 1.2-3.2 s each, all byte-equal to `/records` (see RUN-LIVE.md). Remaining: browsers still
-   need the local proxy (no Nym browser SDK); hint downloads go over Tor/HTTP, not Nym (same for every user);
-   one service, no replication; the cover rate is fixed per proxy (default 2 packets/s).
+3. **P4 in the product over Nym (2026-12-21).** `asac-nym service` serves asac-server's own PIR tables at a
+   persistent Nym address; run several for backup. `asac-nym proxy` is the web client's 127.0.0.1 endpoint and needs
+   no Tor: PIR fetches, and the table downloads too, ride one constant Poisson stream of same-size packets (table
+   chunks fill would-be cover ticks, so downloading changes nothing an observer sees). It fails over to the next
+   service address, caches the tables on disk, and exits if its stream dies so a supervisor restarts it.
+   Live (WSL, real Tor + Nym, see RUN-LIVE.md): 3.5 MB of tables downloaded over Nym in 23 min, version equal to
+   the server's; searches byte-equal to `/records`; killing a service -> next search succeeds via the backup (46 s).
+   Desktop app `crates/asac-desktop` (Tauri): the same page in a window, proxy started, supervised and stopped by
+   the app; window verified on Linux (WSLg). Remaining: Nym gives ~3.5 packets/s here, not the configured rate
+   (sends carry 12 SURBs), so a first download takes ~20-30 min; backup services must serve the same corpus
+   version; the app is unsigned and untested on Windows/macOS; browsers without the app/proxy still can't use Nym.
 4. **Live Tor runs — mostly done 2026-12-13** (Linux/WSL, real Tor network; see RUN-LIVE.md). Board, rate limit,
    `--auth` and PIR over Tor pass. Open: `--features pow` was compiled in and ran, but PoW never visibly engaged
    (not observable at this load); the wasm keyword-PIR client ran through `asac-tor-bridge` over Tor (item 6).

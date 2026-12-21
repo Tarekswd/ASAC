@@ -197,3 +197,19 @@ crates/asac-mix-nym/Cargo.toml --example nym_check -- 127.0.0.1:8099 tor 3`.
 | Keyword "tor" over Nym | 16 ids, 1.2 s |
 | 3 documents over Nym | 2.3 s, 3.2 s, 1.2 s; each byte-equal to `/records` |
 | Logs | service and proxy printed startup lines only |
+
+### Backups, table download over Nym, desktop app (2026-12-21)
+
+`asac-nym proxy 8099 <svc1>,<svc2> - [rate] [cache dir]` (`-` = no Tor upstream).
+
+| Check | Result |
+|---|---|
+| Tables over Nym (in cover ticks) | 26 628 + 3 486 256 B in 1 368 s; proxy `/version` = server's `ac4404b3dd13a788` |
+| Real send rate | ~3.5 packets/s although 10 was configured (Nym client backpressure with 12 SURBs/packet) |
+| Proxy restart with cache | tables loaded from disk; version re-checked with 27 chunk packets |
+| Search, 2 services up | "tor" 16 ids 1.4 s; docs byte-equal; 7.4 s |
+| Service #0 killed | "privacy" 46.1 s (45 s timeout, switched to #1); docs byte-equal |
+| Stream death (first run) | send loop stopped silently during a network/WSL interruption -> fixed: 30 s send timeout, proxy exits for restart |
+| Junk table bytes | `wire::decode_records` tried to allocate 43 GB -> fixed: capacity capped by buffer size |
+| Desktop app (WSLg) | window opens with the page; app starts its proxy, which loads the cache |
+

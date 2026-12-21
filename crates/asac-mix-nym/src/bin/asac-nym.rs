@@ -6,18 +6,26 @@
 //!     packet on its reply SURBs, and reloads the tables when `/version` changes (asac-server re-crawls).
 //!     Keys live in `key dir`, so the Nym address printed at startup stays the same across restarts.
 //!
-//!   asac-nym proxy <listen port> <service nym address> <upstream host:port> [rate=2]
-//!     The browser's endpoint on 127.0.0.1. `POST /answer` and `POST /kw/answer` (the only requests that depend
-//!     on what you search) ride a constant Poisson stream of `rate` same-size packets/s to the service, real or
-//!     cover. Everything else (`/version`, `/records`, `/kw/records`, the page) is relayed to `upstream`.
+//!   asac-nym proxy <listen port> <service address>[,<backup address>...] <upstream host:port | -> [rate=2] [cache dir]
+//!     The browser's endpoint on 127.0.0.1. Everything it needs goes over Nym on one constant Poisson stream of
+//!     `rate` same-size packets/s, real or cover:
+//!     - `POST /answer`, `POST /kw/answer`: private PIR fetches; if a service stops replying the proxy moves to
+//!       the next address in the list and retries.
+//!     - `GET /version`, `/records`, `/kw/records`: served from a copy of the tables downloaded over Nym in
+//!       chunks that ride would-be cover ticks (re-checked every 10 minutes). Until that copy is complete these
+//!       are relayed to `upstream` (Tor), or answered 503 when `upstream` is `-`.
+//!     With `cache dir`, the downloaded tables are kept there and reused at the next start (they are the same
+//!     for every user; the secret hint state stays in the page). The version is still re-checked over Nym.
 //!     Point the web client's endpoint at http://127.0.0.1:<listen port>.
 //!
-//! shortcut: the hint downloads still go over Tor/HTTP, not Nym (they are the same for every user, so they reveal
-//! only that someone is using ASAC). shortcut: the proxy has no auth; it binds 127.0.0.1 only.
+//! shortcut: the proxy has no auth; it binds 127.0.0.1 only. shortcut: backup services must serve the same corpus
+//! version; a failover during a re-crawl can return answers for the other version (the page then shows garbage
+//! for that one search).
 //! Logs: startup, reloads and errors only; never a path, body, or address of a request.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -29,19 +37,21 @@ use tokio::runtime::{Handle, Runtime};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4096; // an index batch; a PACKET is 1 KiB, so anything bigger is junk
-const FETCH_WAIT: Duration = Duration::from_secs(120);
+const FETCH_WAIT: Duration = Duration::from_secs(45); // per service; then fail over
 const RELOAD_EVERY: Duration = Duration::from_secs(60);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["service", upstream, dir] => run_service(upstream, dir),
-        ["proxy", port, service, upstream, ref rest @ ..] if rest.len() <= 1 => {
+        ["proxy", port, services, upstream, ref rest @ ..] if rest.len() <= 2 => {
             let rate = rest.first().map_or(Ok(2.0), |r| r.parse::<f64>()).map_err(|e| format!("rate: {e}"));
-            rate.and_then(|rate| run_proxy(port, service, upstream, rate))
+            let upstream = (upstream != "-").then(|| upstream.to_string());
+            let cache = rest.get(1).map(std::path::PathBuf::from);
+            rate.and_then(|rate| run_proxy(port, services, upstream, rate, cache))
         }
         _ => Err("usage: asac-nym service <upstream host:port> <key dir>\n       \
-                  asac-nym proxy <listen port> <service nym address> <upstream host:port> [rate=2]"
+                  asac-nym proxy <listen port> <service address>[,<backup>...] <upstream host:port | -> [rate=2] [cache dir]"
             .into()),
     };
     if let Err(e) = r {
@@ -114,8 +124,14 @@ fn http_get(upstream: &str, path: &str) -> Result<Vec<u8>, String> {
 
 // ------------------------------------------------------------------------------------------------------ proxy
 
-fn run_proxy(port: &str, service: &str, upstream: &str, rate: f64) -> Result<(), String> {
-    let service: Recipient = service.parse().map_err(|e| format!("bad service address: {e}"))?;
+/// Tables downloaded over Nym: `(version, wire docs, wire kw)`.
+type NymCopy = Arc<RwLock<Option<(String, Vec<u8>, Vec<u8>)>>>;
+
+fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, cache: Option<PathBuf>) -> Result<(), String> {
+    let services: Vec<Recipient> = services
+        .split(',')
+        .map(|a| a.trim().parse().map_err(|e| format!("bad service address: {e}")))
+        .collect::<Result<_, _>>()?;
     let port: u16 = port.parse().map_err(|e| format!("port: {e}"))?;
     if !(rate > 0.0 && rate.is_finite()) {
         return Err("rate must be > 0".into());
@@ -124,21 +140,101 @@ fn run_proxy(port: &str, service: &str, upstream: &str, rate: f64) -> Result<(),
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
     let cover = Arc::new(rt.block_on(async {
         let client = connect_retry().await?;
-        Ok::<_, String>(CoverClient::start(client, service, rate, seed))
+        Ok::<_, String>(CoverClient::start(client, services, rate, seed))
     })?);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind: {e}"))?;
-    println!("asac-nym proxy on http://127.0.0.1:{port}, {rate} packets/s to the service");
+    println!(
+        "asac-nym proxy on http://127.0.0.1:{port}, {rate} packets/s, {} service address(es)",
+        cover.service_count()
+    );
+
+    let copy: NymCopy = Arc::new(RwLock::new(cache.as_deref().and_then(load_cache)));
+    if copy.read().unwrap().is_some() {
+        eprintln!("tables loaded from cache");
+    }
+    rt.spawn(keep_tables(cover.clone(), copy.clone(), cache));
+    let stats = cover.sent.clone();
+    thread::spawn(move || for tick in 1u64.. {
+        thread::sleep(Duration::from_secs(5));
+        if stats.dead.load(std::sync::atomic::Ordering::Relaxed) {
+            // Exit rather than serve with no stream: a supervisor (the desktop app, systemd) restarts us.
+            eprintln!("cover stream stopped; exiting ({stats})");
+            std::process::exit(2);
+        }
+        if tick % 12 == 0 {
+            eprintln!("traffic: {stats}"); // counts only
+        }
+    });
 
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
-        let (cover, handle, up) = (cover.clone(), rt.handle().clone(), upstream.to_string());
+        let (cover, handle, up, copy) = (cover.clone(), rt.handle().clone(), upstream.clone(), copy.clone());
         thread::spawn(move || {
-            if let Err(e) = handle_conn(conn, &cover, &handle, &up) {
+            if let Err(e) = handle_conn(conn, &cover, &handle, up.as_deref(), &copy) {
                 eprintln!("request failed: {}", e.kind()); // the kind only: no path, body, or address
             }
         });
     }
     Ok(())
+}
+
+/// Keep `copy` equal to the service's current tables, downloading both over the mixnet when the version changes.
+/// The cached tables, if all three files are there and decode; anything else is treated as no cache.
+fn load_cache(dir: &Path) -> Option<(String, Vec<u8>, Vec<u8>)> {
+    let read = |f| std::fs::read(dir.join(f)).ok();
+    let (v, docs, kw) = (String::from_utf8(read("version")?).ok()?, read("records.bin")?, read("kw.bin")?);
+    (wire::decode_records(&docs).is_some() && wire::decode_records(&kw).is_some()).then_some((v, docs, kw))
+}
+
+fn save_cache(dir: &Path, (v, docs, kw): &(String, Vec<u8>, Vec<u8>)) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // version last: a crash mid-save leaves an old version that the next check replaces
+    std::fs::write(dir.join("records.bin"), docs)?;
+    std::fs::write(dir.join("kw.bin"), kw)?;
+    std::fs::write(dir.join("version"), v)
+}
+
+async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathBuf>) {
+    let mut failures = 0;
+    loop {
+        let t0 = std::time::Instant::now();
+        // The docs table is small (~30 chunks), so downloading it doubles as the version check.
+        let got = match cover.download(Table::Docs).await {
+            Some((v, _)) if copy.read().unwrap().as_ref().is_some_and(|c| c.0.as_bytes() == v) => Some(None),
+            Some((v, docs)) => cover.download(Table::Keywords).await.filter(|(kv, _)| *kv == v).map(|(_, kw)| {
+                Some((String::from_utf8_lossy(&v).into_owned(), docs, kw))
+            }),
+            None => None,
+        };
+        match got {
+            Some(Some(fresh)) => {
+                eprintln!(
+                    "tables downloaded over Nym ({} + {} bytes, {:.0}s)",
+                    fresh.1.len(),
+                    fresh.2.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+                if let Some(dir) = &cache {
+                    if let Err(e) = save_cache(dir, &fresh) {
+                        eprintln!("could not save the table cache: {}", e.kind());
+                    }
+                }
+                *copy.write().unwrap() = Some(fresh);
+                failures = 0;
+            }
+            Some(None) => failures = 0, // unchanged
+            None => {
+                failures += 1;
+                if failures >= 2 {
+                    let i = cover.fail_over();
+                    eprintln!("table download failed twice; switched to service #{i}");
+                    failures = 0;
+                }
+                continue;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
 }
 
 async fn connect_retry() -> Result<MixnetClient, String> {
@@ -153,7 +249,13 @@ async fn connect_retry() -> Result<MixnetClient, String> {
     Err(format!("could not connect to Nym after 3 attempts: {last}"))
 }
 
-fn handle_conn(mut conn: TcpStream, cover: &CoverClient, rt: &Handle, upstream: &str) -> io::Result<()> {
+fn handle_conn(
+    mut conn: TcpStream,
+    cover: &CoverClient,
+    rt: &Handle,
+    upstream: Option<&str>,
+    copy: &NymCopy,
+) -> io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -188,13 +290,35 @@ fn handle_conn(mut conn: TcpStream, cover: &CoverClient, rt: &Handle, upstream: 
                 body.extend_from_slice(&chunk[..n]);
             }
             body.truncate(req.content_length);
-            match rt.block_on(cover.fetch(table, &body, FETCH_WAIT)) {
-                Some(answer) if !answer.is_empty() => respond(&mut conn, "200 OK", &answer),
-                _ => respond(&mut conn, "504 Gateway Timeout", b"no reply over the mixnet"),
+            // Try each service once; the same batch to a second service reveals nothing new.
+            for _ in 0..cover.service_count() {
+                if let Some(answer) = rt.block_on(cover.fetch(table, &body, FETCH_WAIT)) {
+                    if !answer.is_empty() {
+                        return respond(&mut conn, "200 OK", &answer);
+                    }
+                }
+                let i = cover.fail_over();
+                eprintln!("no reply from the service; switched to service #{i}");
             }
+            respond(&mut conn, "504 Gateway Timeout", b"no reply over the mixnet")
         }
         ("OPTIONS", _) => respond(&mut conn, "204 No Content", b""),
-        _ => relay(conn, &buf, upstream),
+        ("GET", _) if matches!(req.path.as_str(), "/version" | "/records" | "/kw/records") => {
+            let served = copy.read().unwrap().as_ref().map(|(v, docs, kw)| match req.path.as_str() {
+                "/version" => v.as_bytes().to_vec(),
+                "/records" => docs.clone(),
+                _ => kw.clone(),
+            });
+            match (served, upstream) {
+                (Some(body), _) => respond(&mut conn, "200 OK", &body),
+                (None, Some(up)) => relay(conn, &buf, up),
+                (None, None) => respond(&mut conn, "503 Service Unavailable", b"tables still downloading over Nym"),
+            }
+        }
+        _ => match upstream {
+            Some(up) => relay(conn, &buf, up),
+            None => respond(&mut conn, "404 Not Found", b""),
+        },
     }
 }
 
@@ -256,6 +380,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_cache_round_trips_and_rejects_junk() {
+        let dir = std::env::temp_dir().join(format!("asac-nym-cache-test-{}", std::process::id()));
+        let docs = wire::encode_records(&[b"a".to_vec(), b"bc".to_vec()]);
+        let kw = wire::encode_records(&[b"k".to_vec()]);
+        let entry = ("0123456789abcdef".to_string(), docs, kw);
+        save_cache(&dir, &entry).unwrap();
+        assert_eq!(load_cache(&dir), Some(entry));
+        std::fs::write(dir.join("kw.bin"), b"junk").unwrap();
+        assert_eq!(load_cache(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_request_line_and_length() {

@@ -29,7 +29,8 @@ pub fn decode_records(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
     let n = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
     let mut off = 4;
-    let mut out = Vec::with_capacity(n);
+    // The count is untrusted: every record takes at least 4 bytes, so never reserve more than the buffer can hold.
+    let mut out = Vec::with_capacity(n.min((buf.len() - 4) / 4));
     for _ in 0..n {
         if off + 4 > buf.len() {
             return None;
@@ -83,6 +84,15 @@ pub fn decode_indices(buf: &[u8], n: usize) -> Result<Vec<usize>, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A forged count must be rejected, not turned into a huge allocation (4 junk bytes once asked for 43 GB).
+    #[test]
+    fn forged_record_count_is_rejected_cheaply() {
+        assert_eq!(decode_records(b"junk"), None);
+        assert_eq!(decode_records(&u32::MAX.to_le_bytes()), None);
+        let ok = encode_records(&[b"a".to_vec(), Vec::new()]);
+        assert_eq!(decode_records(&ok), Some(vec![b"a".to_vec(), Vec::new()]));
+    }
 
     #[test]
     fn records_roundtrip() {

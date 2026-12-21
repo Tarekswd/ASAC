@@ -1,0 +1,20 @@
+# Standalone crate (excluded from the workspace, like asac-mix-nym): Tauri's dependency tree is large and needs a
+# newer toolchain than the repo's 1.92 pin. Build: cargo build --release --manifest-path crates/asac-desktop/Cargo.toml
+[package]
+name = "asac-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "ASAC desktop app: the private-search page in a native window, with the Nym cover-traffic proxy started and stopped by the app."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+# Serve the bundled page from the app itself (no dev server).
+custom-protocol = ["tauri/custom-protocol"]

@@ -10,14 +10,16 @@
 //! batches (which hide the record, see asac-pir) and cover, from an anonymous SURB sender.
 //!
 //! Wire (inside the frame): request `[id:u32][table:u8][index batch]`, cover = empty; reply `[id:u32][answer]`,
-//! cover reply = empty.
+//! cover reply = empty. Table download: request `[id][2 + table][chunk:u32]`, reply
+//! `[id][version:16][total:u32][chunk bytes]` ([`CHUNK`] bytes of the table's `wire::encode_records` form).
+//! Chunk requests ride ticks that would otherwise be cover, so downloading changes nothing an observer sees.
 //!
-//! shortcut: the client's PIANO hints come from the tables' `/records` download (Tor/HTTP), not over Nym; one
-//! service, no replication. shortcut: the scheduler's delay PRNG is not a CSPRNG, which is fine for Loopix
+//! Backup services: a client may know several service addresses (each serving the same tables); it sends to one
+//! and moves to the next with [`CoverClient::fail_over`] when replies stop. shortcut: the scheduler's delay PRNG is not a CSPRNG, which is fine for Loopix
 //! (timings are public Poisson; secrecy is not what hides real sends, see PIR-SECURITY O6).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -38,6 +40,8 @@ pub const REPLY: usize = 1024;
 /// in reserve and only spends below it to re-request more, so with fewer per packet replies stall on 10 s
 /// re-requests (seen live: 1 SURB/packet timed out).
 pub const SURBS: u32 = 12;
+/// Table bytes per download chunk: REPLY minus frame length, id, version and total.
+pub const CHUNK: usize = REPLY - 4 - 4 - 16 - 4;
 
 /// Which PIR table a request reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +59,10 @@ struct Pir {
 pub struct Tables {
     docs: Pir,
     kw: Pir,
+    /// `keyword::corpus_version`, the same value asac-server's `/version` returns for these tables.
+    version: [u8; 16],
+    /// `wire::encode_records` of docs and kw, served in [`CHUNK`]s.
+    wire: [Vec<u8>; 2],
 }
 
 impl Tables {
@@ -70,9 +78,13 @@ impl Tables {
     /// Serve two tables exactly as given, e.g. asac-server's `/records` and `/kw/records`, so the answers match
     /// the hints a client built from those same downloads.
     pub fn from_tables(docs: &[Vec<u8>], kw: &[Vec<u8>]) -> Self {
+        let mut version = [0u8; 16];
+        version.copy_from_slice(keyword::corpus_version(docs, kw).as_bytes());
         Self {
             docs: Pir { n: docs.len(), db: SingleServerDb::from_records(docs) },
             kw: Pir { n: kw.len(), db: SingleServerDb::from_records(kw) },
+            version,
+            wire: [wire::encode_records(docs), wire::encode_records(kw)],
         }
     }
 
@@ -85,12 +97,25 @@ impl Tables {
         let pir = match payload[4] {
             0 => &self.docs,
             1 => &self.kw,
+            t @ (2 | 3) => return self.chunk(&payload[..4], &self.wire[t as usize - 2], &payload[5..]),
             _ => return Vec::new(),
         };
         match wire::decode_indices(&payload[5..], pir.n) {
             Ok(idx) => [&payload[..4], &Server::new(&pir.db).answer(&idx)[..]].concat(),
             Err(_) => Vec::new(),
         }
+    }
+}
+
+impl Tables {
+    fn chunk(&self, id: &[u8], table: &[u8], idx: &[u8]) -> Vec<u8> {
+        let Ok(idx) = <[u8; 4]>::try_from(idx).map(u32::from_le_bytes) else { return Vec::new() };
+        let start = (idx as usize).saturating_mul(CHUNK);
+        if start >= table.len() {
+            return Vec::new();
+        }
+        let part = &table[start..(start + CHUNK).min(table.len())];
+        [id, &self.version[..], &(table.len() as u32).to_le_bytes(), part].concat()
     }
 }
 
@@ -118,43 +143,72 @@ pub async fn serve(mut client: MixnetClient, tables: Arc<RwLock<Tables>>, stats:
 pub struct Sent {
     pub real: AtomicU64,
     pub cover: AtomicU64,
+    pub filler: AtomicU64,
     pub received: AtomicU64,
     pub replied: AtomicU64,
+    /// Set when the client's send loop has stopped (no more real or cover packets will go out).
+    pub dead: AtomicBool,
 }
 
 impl std::fmt::Display for Sent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        write!(f, "sent {} real + {} cover, received {}, replied {}", g(&self.real), g(&self.cover), g(&self.received), g(&self.replied))
+        write!(f, "sent {} real + {} download + {} cover, received {}, replied {}", g(&self.real), g(&self.filler), g(&self.cover), g(&self.received), g(&self.replied))
     }
 }
 
 /// A client that keeps a constant Poisson-rate packet stream to the service and multiplexes PIR fetches onto it.
 pub struct CoverClient {
     queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    filler: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    services: Arc<Vec<Recipient>>,
+    current: Arc<AtomicUsize>,
     pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
     next_id: AtomicU32,
     pub sent: Arc<Sent>,
 }
 
 impl CoverClient {
-    /// Start the send loop (rate `rate` packets/s) and the reply loop on `client`, aimed at `service`.
-    pub fn start(mut client: MixnetClient, service: Recipient, rate: f64, seed: u64) -> Self {
+    /// Start the send loop (rate `rate` packets/s) and the reply loop on `client`, aimed at the first of
+    /// `services` (the others are backups, see [`fail_over`](Self::fail_over)).
+    pub fn start(mut client: MixnetClient, services: Vec<Recipient>, rate: f64, seed: u64) -> Self {
+        assert!(!services.is_empty(), "at least one service");
+        let services = Arc::new(services);
+        let current: Arc<AtomicUsize> = Arc::default();
         let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
+        let filler: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> = Arc::default();
         let sent: Arc<Sent> = Arc::default();
         let sender: MixnetClientSender = client.split_sender();
 
-        let (q, s) = (queue.clone(), sent.clone());
+        let (q, fq, s, svc, cur) = (queue.clone(), filler.clone(), sent.clone(), services.clone(), current.clone());
         tokio::spawn(async move {
             let mut sched = PoissonScheduler::new(rate, seed);
             loop {
                 // Delay drawn before looking at the queue: the schedule never depends on real traffic.
                 tokio::time::sleep(Duration::from_secs_f64(sched.next_delay())).await;
+                // Real first, then a download chunk, else cover: all three are the same size on the wire.
                 let real = q.lock().unwrap().pop_front();
-                let counter = if real.is_some() { &s.real } else { &s.cover };
-                let pkt = frame(&real.unwrap_or_default(), PACKET).expect("request fits PACKET");
-                if sender.send_message(service, pkt, IncludedSurbs::new(SURBS)).await.is_err() {
+                let (payload, counter) = match real {
+                    Some(r) => (r, &s.real),
+                    None => match fq.lock().unwrap().pop_front() {
+                        Some(f) => (f, &s.filler),
+                        None => (Vec::new(), &s.cover),
+                    },
+                };
+                let pkt = frame(&payload, PACKET).expect("request fits PACKET");
+                let to = svc[cur.load(Ordering::Relaxed) % svc.len()];
+                // A send that errors or hangs means the stream (and cover) has stopped: say so and stop, so the owner
+                // can restart rather than sit silently with real requests queued behind a dead stream.
+                let send = sender.send_message(to, pkt, IncludedSurbs::new(SURBS));
+                let failure = match tokio::time::timeout(Duration::from_secs(30), send).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some("send blocked for 30 s".to_string()),
+                };
+                if let Some(why) = failure {
+                    eprintln!("mixnet send failed: {why}");
+                    s.dead.store(true, Ordering::Relaxed);
                     break;
                 }
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -178,17 +232,91 @@ impl CoverClient {
             }
         });
 
-        Self { queue, pending, next_id: AtomicU32::new(1), sent }
+        Self { queue, filler, services, current, pending, next_id: AtomicU32::new(1), sent }
+    }
+
+    /// Switch to the next service address (call when one stops replying). Returns the new index.
+    pub fn fail_over(&self) -> usize {
+        (self.current.fetch_add(1, Ordering::Relaxed) + 1) % self.services.len()
+    }
+
+    /// How many service addresses this client knows.
+    pub fn service_count(&self) -> usize {
+        self.services.len()
+    }
+
+    fn register(&self, body: &[u8]) -> (Vec<u8>, oneshot::Receiver<Vec<u8>>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        ([&id.to_le_bytes()[..], body].concat(), rx)
+    }
+
+    /// Download one table (its `wire::encode_records` bytes) over the mixnet in [`CHUNK`]s carried by would-be
+    /// cover ticks. Returns `(version, bytes)`, or `None` if the service stopped answering or its version
+    /// changed mid-download (call again).
+    pub async fn download(&self, table: Table) -> Option<([u8; 16], Vec<u8>)> {
+        let ask = |idx: u32| self.register(&[&[2 + table as u8][..], &idx.to_le_bytes()].concat());
+        let parse = |r: Vec<u8>| -> Option<([u8; 16], usize, Vec<u8>)> {
+            let v: [u8; 16] = r.get(..16)?.try_into().ok()?;
+            let total = u32::from_le_bytes(r.get(16..20)?.try_into().ok()?) as usize;
+            Some((v, total, r[20..].to_vec()))
+        };
+        let (p, rx) = ask(0);
+        self.filler.lock().unwrap().push_back(p);
+        let (version, total, first) =
+            parse(tokio::time::timeout(Duration::from_secs(120), rx).await.ok()?.ok()?)?;
+        let n = total.div_ceil(CHUNK).max(1);
+        let mut parts: Vec<Option<Vec<u8>>> = vec![None; n];
+        parts[0] = Some(first);
+        for _pass in 0..3 {
+            let missing: Vec<usize> = (0..n).filter(|&i| parts[i].is_none()).collect();
+            if missing.is_empty() {
+                break;
+            }
+            let rxs: Vec<_> = missing
+                .iter()
+                .map(|&i| {
+                    let (p, rx) = ask(i as u32);
+                    self.filler.lock().unwrap().push_back(p);
+                    (i, rx)
+                })
+                .collect();
+            // Wait while replies keep coming (the real send rate can be below `rate` when the Nym client applies
+            // backpressure); give the pass up after 3 chunks in a row see nothing for 90 s.
+            let mut misses = 0;
+            for (i, rx) in rxs {
+                if misses >= 3 {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_secs(90), rx).await {
+                    Ok(Ok(r)) => {
+                        let (v, t, bytes) = parse(r)?;
+                        if v != version || t != total {
+                            return None; // re-crawled mid-download
+                        }
+                        parts[i] = Some(bytes);
+                        misses = 0;
+                    }
+                    _ => misses += 1,
+                }
+            }
+            self.filler.lock().unwrap().clear(); // drop requests the deadline gave up on
+            self.pending.lock().unwrap().retain(|_, tx| !tx.is_closed());
+        }
+        let mut out: Vec<u8> = parts.into_iter().collect::<Option<Vec<_>>>()?.concat();
+        out.truncate(total);
+        (out.len() == total).then_some((version, out))
     }
 
     /// Fetch the server's PIR answer for `batch` (wire-encoded indices) from `table`. The request rides the next
     /// free Poisson tick in place of a cover packet. `None` on timeout.
     pub async fn fetch(&self, table: Table, batch: &[u8], wait: Duration) -> Option<Vec<u8>> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let payload = [&id.to_le_bytes()[..], &[table as u8], batch].concat();
-        frame(&payload, PACKET)?; // too big for one packet: queueing it would kill the send loop
+        if 5 + batch.len() + 4 > PACKET {
+            return None; // too big for one packet: queueing it would kill the send loop
+        }
+        let (payload, rx) = self.register(&[&[table as u8][..], batch].concat());
+        let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
         self.queue.lock().unwrap().push_back(payload);
         let got = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok);
         self.pending.lock().unwrap().remove(&id);
@@ -227,6 +355,30 @@ mod tests {
         assert!(t.answer(&oob).is_empty(), "out-of-range index rejected");
     }
 
+    // Offline: chunks rebuild the exact wire form of each table and carry the corpus version.
+    #[test]
+    fn chunks_rebuild_the_tables() {
+        let (t, docs, kw) = Tables::from_records(&demo());
+        let version = keyword::corpus_version(&docs, &kw);
+        for (table, want) in [(Table::Docs, wire::encode_records(&docs)), (Table::Keywords, wire::encode_records(&kw))] {
+            let mut got = Vec::new();
+            for i in 0u32.. {
+                let req = [&9u32.to_le_bytes()[..], &[2 + table as u8], &i.to_le_bytes()].concat();
+                let r = t.answer(&req);
+                if r.is_empty() {
+                    break;
+                }
+                assert!(frame(&r, REPLY).is_some(), "chunk reply fits REPLY");
+                assert_eq!(&r[..4], &9u32.to_le_bytes());
+                assert_eq!(&r[4..20], version.as_bytes());
+                assert_eq!(u32::from_le_bytes(r[20..24].try_into().unwrap()) as usize, want.len());
+                got.extend_from_slice(&r[24..]);
+            }
+            assert_eq!(got, want);
+        }
+        assert!(t.answer(&[1, 0, 0, 0, 2, 0]).is_empty(), "short chunk index rejected");
+    }
+
     // Gateway registration / directory reads on the live network time out now and then; retry a few times.
     async fn connect_retry() -> MixnetClient {
         let mut last = None;
@@ -257,7 +409,7 @@ mod tests {
             let svc_stats: Arc<Sent> = Arc::default();
             tokio::spawn(serve(svc, Arc::new(RwLock::new(tables)), svc_stats.clone()));
             let cli = connect_retry().await;
-            let cover = CoverClient::start(cli, addr, 4.0, 0xA5AC);
+            let cover = CoverClient::start(cli, vec![addr], 4.0, 0xA5AC);
 
             // Client hints, as the browser builds them from /records and /kw/records.
             let width = |t: &[Vec<u8>]| t.iter().map(Vec::len).max().unwrap();
