@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use asac_mix::{frame, unframe, PoissonScheduler};
@@ -64,11 +64,16 @@ impl Tables {
             records.iter().map(|r| r[..r.len().min(REPLY - 8)].to_vec()).collect();
         docs.resize(keyword::perfect_square_at_least(docs.len().max(keyword::MIN_BUCKETS)), Vec::new());
         let kw = keyword::table_from_records(&docs);
-        let t = Self {
-            docs: Pir { n: docs.len(), db: SingleServerDb::from_records(&docs) },
-            kw: Pir { n: kw.len(), db: SingleServerDb::from_records(&kw) },
-        };
-        (t, docs, kw)
+        (Self::from_tables(&docs, &kw), docs, kw)
+    }
+
+    /// Serve two tables exactly as given, e.g. asac-server's `/records` and `/kw/records`, so the answers match
+    /// the hints a client built from those same downloads.
+    pub fn from_tables(docs: &[Vec<u8>], kw: &[Vec<u8>]) -> Self {
+        Self {
+            docs: Pir { n: docs.len(), db: SingleServerDb::from_records(docs) },
+            kw: Pir { n: kw.len(), db: SingleServerDb::from_records(kw) },
+        }
     }
 
     /// The reply payload for a request payload: `[id][answer]`, or empty for cover or anything malformed
@@ -90,15 +95,17 @@ impl Tables {
 }
 
 /// Run the search service on `client` until the mixnet stream ends: answer every packet that carries SURBs.
-/// Packets without SURBs are dropped (the service never asks for or uses a sender's address).
-pub async fn serve(mut client: MixnetClient, tables: Tables, stats: Arc<Sent>) {
+/// Packets without SURBs are dropped (the service never asks for or uses a sender's address). `tables` may be
+/// swapped while serving (a re-crawl); each packet is answered from one consistent snapshot.
+pub async fn serve(mut client: MixnetClient, tables: Arc<RwLock<Tables>>, stats: Arc<Sent>) {
     let sender = client.split_sender();
     while let Some(msgs) = client.wait_for_messages().await {
         for m in msgs {
             stats.received.fetch_add(1, Ordering::Relaxed);
             let Some(tag) = m.sender_tag else { continue };
             let payload = unframe(&m.message).unwrap_or_default();
-            let reply = frame(&tables.answer(&payload), REPLY).unwrap_or_else(|| frame(&[], REPLY).unwrap());
+            let answer = tables.read().map(|t| t.answer(&payload)).unwrap_or_default();
+            let reply = frame(&answer, REPLY).unwrap_or_else(|| frame(&[], REPLY).unwrap());
             if sender.send_reply(tag, reply).await.is_ok() {
                 stats.replied.fetch_add(1, Ordering::Relaxed);
             }
@@ -181,6 +188,7 @@ impl CoverClient {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let payload = [&id.to_le_bytes()[..], &[table as u8], batch].concat();
+        frame(&payload, PACKET)?; // too big for one packet: queueing it would kill the send loop
         self.queue.lock().unwrap().push_back(payload);
         let got = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok);
         self.pending.lock().unwrap().remove(&id);
@@ -247,7 +255,7 @@ mod tests {
             let svc = connect_retry().await;
             let addr = *svc.nym_address();
             let svc_stats: Arc<Sent> = Arc::default();
-            tokio::spawn(serve(svc, tables, svc_stats.clone()));
+            tokio::spawn(serve(svc, Arc::new(RwLock::new(tables)), svc_stats.clone()));
             let cli = connect_retry().await;
             let cover = CoverClient::start(cli, addr, 4.0, 0xA5AC);
 

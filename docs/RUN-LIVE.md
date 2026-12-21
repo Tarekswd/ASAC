@@ -183,3 +183,17 @@ the per-post defenses for a public board.
 Legal/safety: hosting third-party claims (e.g. about corruption) sits behind the Phase 3 gate
 ([ROADMAP.md](ROADMAP.md)) — legal counsel + an abuse/takedown process before any public board. The
 signature + pre-moderation queue + blocklist are a first safety layer, not legal clearance.
+
+## P4 over Nym (2026-12-21)
+
+Stack (WSL): `asac-server` onion -> `asac-tor-bridge 8098 <onion>` -> `asac-nym service 127.0.0.1:8098 <key dir>`
+(prints its Nym address; keys in `<key dir>` keep it stable) -> `asac-nym proxy 8099 <service address> 127.0.0.1:8098 [rate]`.
+Point the web client's endpoint at `http://127.0.0.1:8099`. Check: `cargo run --manifest-path
+crates/asac-mix-nym/Cargo.toml --example nym_check -- 127.0.0.1:8099 tor 3`.
+
+| Check | Result |
+|---|---|
+| Tables through proxy (relayed over Tor) | 256 docs, 5929 keyword buckets |
+| Keyword "tor" over Nym | 16 ids, 1.2 s |
+| 3 documents over Nym | 2.3 s, 3.2 s, 1.2 s; each byte-equal to `/records` |
+| Logs | service and proxy printed startup lines only |
