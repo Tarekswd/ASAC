@@ -3,60 +3,147 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ASAC web client (demo)</title>
+<title>ASAC private search</title>
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <style>
-  body{font-family:system-ui,Segoe UI,Arial,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;line-height:1.5}
-  h1{font-size:1.4rem} fieldset{margin:1rem 0;border:1px solid #ccc;border-radius:8px}
-  textarea,input{font:inherit} textarea{width:100%} button{font:inherit;padding:.3rem .8rem}
-  .out{font-family:Consolas,monospace;background:#f3f3f3;padding:.4rem .6rem;border-radius:6px;min-height:1.4em;white-space:pre-wrap}
-  .note{background:#fff7e6;border-left:3px solid #e0a800;padding:.5rem .8rem;font-size:.9rem}
-  #results{background:transparent;padding:0;font-family:inherit}
-  .res{margin:.6rem 0;background:#fff;border:1px solid #eee;border-radius:6px;padding:.45rem .7rem}
-  .res a{font-size:1.05rem;text-decoration:none;color:#1a56c4}
-  .res .u{color:#0a7d33;font-size:.8rem;word-break:break-all}
-  .res .s{color:#555;font-size:.9rem;margin-top:.15rem}
+  :root{
+    color-scheme:dark;
+    --bg:#0b1020; --panel:#121a30; --panel2:#18213b; --line:#26304d;
+    --text:#e6e9f2; --muted:#8a93ab; --green:#34d399; --blue:#60a5fa; --warn:#fbbf24; --bad:#f87171;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:radial-gradient(1200px 600px at 50% -200px,#16224a 0%,var(--bg) 60%);
+       color:var(--text);font:16px/1.5 system-ui,"Segoe UI",Arial,sans-serif;display:flex;flex-direction:column}
+  a{color:var(--blue)}
+  code{font-family:Consolas,monospace;font-size:.9em;background:var(--panel2);padding:.05rem .3rem;border-radius:4px}
+  button,input,textarea{font:inherit;color:inherit}
+  :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+
+  header{display:flex;align-items:center;gap:.75rem;padding:.9rem 1.25rem}
+  .brand{display:flex;align-items:center;gap:.6rem;font-weight:600;letter-spacing:.02em}
+  .grow{flex:1}
+  .status{display:flex;align-items:center;gap:.45rem;font-size:.85rem;color:var(--muted);
+          background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:.25rem .75rem}
+  .dot{width:.55rem;height:.55rem;border-radius:50%;background:var(--muted)}
+  .status[data-s=busy] .dot{background:var(--warn);animation:pulse 1.2s infinite}
+  .status[data-s=ok] .dot{background:var(--green)}
+  .status[data-s=err] .dot{background:var(--bad)}
+  @keyframes pulse{50%{opacity:.3}}
+  .icon-btn{background:none;border:1px solid var(--line);border-radius:8px;padding:.3rem .6rem;cursor:pointer;color:var(--muted)}
+  .icon-btn:hover{color:var(--text);border-color:var(--muted)}
+
+  main{flex:1;width:100%;max-width:46rem;margin:0 auto;padding:0 1.25rem 3rem}
+  .hero{text-align:center;padding:14vh 0 1.5rem;transition:padding .25s}
+  .hero h1{font-size:2rem;margin:.6rem 0 .2rem;font-weight:650}
+  .hero p{color:var(--muted);margin:0}
+  body.searched .hero{padding:1rem 0 .5rem}
+  body.searched .hero img,body.searched .hero h1,body.searched .hero p{display:none}
+
+  form.search{display:flex;align-items:center;gap:.5rem;background:var(--panel);border:1px solid var(--line);
+              border-radius:999px;padding:.35rem .4rem .35rem 1.1rem;margin-top:1.5rem;box-shadow:0 8px 30px #0006}
+  form.search:focus-within{border-color:var(--blue)}
+  form.search input{flex:1;background:none;border:0;outline:0;font-size:1.1rem;padding:.45rem 0;min-width:0}
+  form.search button{background:linear-gradient(135deg,var(--green),var(--blue));color:#06101f;border:0;font-weight:600;
+                     border-radius:999px;padding:.55rem 1.3rem;cursor:pointer}
+  form.search button:disabled{opacity:.4;cursor:default}
+  .hint{color:var(--muted);font-size:.8rem;text-align:center;margin-top:.6rem}
+  kbd{font-family:inherit;border:1px solid var(--line);border-radius:4px;padding:0 .3rem}
+
+  .progress{height:3px;background:var(--panel2);border-radius:2px;overflow:hidden;margin:1.2rem 0 .3rem;visibility:hidden}
+  .progress.on{visibility:visible}
+  .progress div{height:100%;width:0;background:linear-gradient(90deg,var(--green),var(--blue));transition:width .2s}
+  .meta{color:var(--muted);font-size:.85rem;min-height:1.3em}
+  .res{padding:.9rem 0;border-bottom:1px solid var(--line)}
+  .res .u{color:var(--green);font-size:.8rem;word-break:break-all}
+  .res a{display:inline-block;font-size:1.15rem;text-decoration:none;margin:.1rem 0}
+  .res a:hover{text-decoration:underline}
+  .res .s{color:#b6bdd0;font-size:.92rem}
+  .empty{color:var(--muted);text-align:center;padding:2rem 0}
+
+  details.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin-top:1rem}
+  details.panel summary{cursor:pointer;padding:.75rem 1rem;font-weight:600;list-style:none}
+  details.panel summary::before{content:"\25B8";display:inline-block;margin-right:.5rem;transition:transform .15s;color:var(--muted)}
+  details.panel[open] summary::before{transform:rotate(90deg)}
+  details.panel .body{padding:0 1rem 1rem;font-size:.92rem;color:#c3c9da}
+  .row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.6rem 0}
+  .field{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.4rem .6rem}
+  .btn{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.4rem .9rem;cursor:pointer}
+  .btn:hover{border-color:var(--muted)}
+  .btn.danger{color:var(--bad)}
+  .out{font-family:Consolas,monospace;background:var(--bg);border:1px solid var(--line);padding:.4rem .6rem;
+       border-radius:8px;min-height:1.4em;white-space:pre-wrap;font-size:.85rem}
+  .note{border-left:3px solid var(--warn);padding:.3rem .8rem;margin:.6rem 0;color:#d9cfa8}
+  footer{color:var(--muted);font-size:.78rem;text-align:center;padding:1rem}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
-<h1><img src="icon.svg" alt="" width="30" height="30" style="vertical-align:-7px;margin-right:9px">ASAC private-search client &mdash; wasm demo</h1>
-<p class="note"><b>Prototype, not audited.</b> Search is keyword-PIR over PIANO: your browser turns each term into
-private index batches, the server XORs records without learning which, and results are recovered here.</p>
+<header>
+  <div class="brand"><img src="icon.svg" alt="" width="26" height="26">ASAC</div>
+  <div class="grow"></div>
+  <div class="status" id="status" data-s="idle" role="status" aria-live="polite"><span class="dot"></span><span id="statusText">not connected</span></div>
+  <button class="icon-btn" id="openSettings" aria-controls="settings" title="Settings">Settings</button>
+</header>
 
-<fieldset>
-  <legend>Private search</legend>
-  <p>On first connect your browser streams the document and keyword tables once into small secret hints, kept on
-  this device (IndexedDB) until the server's corpus changes. Every search then sends a fixed number of private
-  index batches (3 keyword + a constant number of documents), so the server learns neither your terms nor your
-  results. Start a server first (<code>asac-pir-httpd</code>, or <code>asac-server</code> over Tor via
-  <code>asac-tor-bridge</code>).</p>
-  <p><b>On this device:</b> the cached hints record which hints your searches used, so someone with access to this
-  browser profile may be able to infer past searches. Press <i>Forget this device</i> when done, or use a browser
-  that clears site data on close.</p>
-  <p>Endpoint: <input id="sep" value="http://127.0.0.1:8099" style="width:16rem">
-     <button id="load">Connect</button> <button id="forget">Forget this device</button> <span id="loadOut"></span></p>
-  <p><input id="q" placeholder="search terms&hellip;" style="width:22rem" disabled>
-     <button id="go" disabled>Search</button></p>
-  <div id="results" class="out"></div>
-</fieldset>
+<main>
+  <section class="hero">
+    <img src="icon.svg" alt="" width="72" height="72">
+    <h1>Private search</h1>
+    <p>The server answers without learning what you searched for or what you found.</p>
+    <form class="search" id="searchForm" role="search">
+      <label for="q" class="sr" style="position:absolute;left:-9999px">Search terms</label>
+      <input id="q" type="search" placeholder="Search privately&hellip;" autocomplete="off" disabled>
+      <button id="go" type="submit" disabled>Search</button>
+    </form>
+    <div class="hint">Press <kbd>/</kbd> to search &middot; each search sends the same number of private lookups</div>
+  </section>
 
-<fieldset>
-  <legend>Decoy query (cover)</legend>
-  <p>Vetted terms, one per line:</p>
-  <textarea id="terms" rows="3">privacy
+  <div class="progress" id="progress" aria-hidden="true"><div></div></div>
+  <div class="meta" id="meta" aria-live="polite"></div>
+  <div id="results"></div>
+
+  <details class="panel" id="settings">
+    <summary>Connection &amp; privacy</summary>
+    <div class="body">
+      <div class="row">
+        <label for="sep">Endpoint</label>
+        <input id="sep" class="field" value="http://127.0.0.1:8099" style="flex:1;min-width:14rem">
+        <button class="btn" id="load">Connect</button>
+      </div>
+      <div class="out" id="loadOut"></div>
+      <p class="note"><b>Prototype, not audited.</b> Search is keyword-PIR over PIANO: this device turns each term into
+      private index batches, the server XORs records without learning which, and results are recovered here.</p>
+      <p>On first connect the document and keyword tables are streamed once into small secret hints, kept on this device
+      (IndexedDB) until the server's corpus changes. Every search then sends a fixed number of private index batches
+      (3 keyword + a constant number of documents). Servers: <code>asac-pir-httpd</code>, <code>asac-server</code> over
+      Tor via <code>asac-tor-bridge</code>, or the desktop app's built-in Nym proxy.</p>
+      <p><b>On this device:</b> the cached hints record which hints your searches used, so someone with access to this
+      profile may be able to infer past searches. Forget this device when done.</p>
+      <div class="row"><button class="btn danger" id="forget">Forget this device</button></div>
+    </div>
+  </details>
+
+  <details class="panel">
+    <summary>Developer tools</summary>
+    <div class="body">
+      <p>Decoy query (cover) &mdash; vetted terms, one per line:</p>
+      <textarea id="terms" class="field" rows="3" style="width:100%">privacy
 search
 onion
 anonymity
 metadata</textarea>
-  <p>Max words: <input id="mw" type="number" value="3" min="1" style="width:4rem"> <button id="decoy">Generate decoy</button></p>
-  <div class="out" id="decoyOut"></div>
-</fieldset>
-
-<fieldset>
-  <legend>Cover-traffic delay</legend>
-  <p>Poisson rate (msgs/sec): <input id="rate" type="number" value="2" step="0.1" min="0.1" style="width:5rem"> <button id="delay">Next delay</button></p>
-  <div class="out" id="delayOut"></div>
-</fieldset>
+      <div class="row"><label for="mw">Max words</label>
+        <input id="mw" class="field" type="number" value="3" min="1" style="width:5rem">
+        <button class="btn" id="decoy">Generate decoy</button></div>
+      <div class="out" id="decoyOut"></div>
+      <div class="row" style="margin-top:1rem"><label for="rate">Cover-traffic Poisson rate (msgs/s)</label>
+        <input id="rate" class="field" type="number" value="2" step="0.1" min="0.1" style="width:5rem">
+        <button class="btn" id="delay">Next delay</button></div>
+      <div class="out" id="delayOut"></div>
+    </div>
+  </details>
+</main>
+<footer>ASAC &middot; prototype, not audited &middot; hints stay on this device</footer>
 
 <script type="module">
   import init, { KeywordSession, decoy_query, cover_delay_secs } from "./pkg/asac_web.js";
@@ -64,6 +151,10 @@ metadata</textarea>
   const $ = id => document.getElementById(id);
   const sep = () => $("sep").value.replace(/\/+$/, "");
   const esc = s => { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; };
+  // Result URLs come from crawled pages: only http(s) may become a clickable link (no javascript: etc.).
+  const safeHref = u => /^https?:\/\//i.test(u || "") ? esc(u) : "#";
+  const status = (s, text) => { $("status").dataset.s = s; $("statusText").textContent = text; };
+  const progress = f => { $("progress").classList.toggle("on", f !== null); $("progress").firstElementChild.style.width = ((f ?? 0) * 100) + "%"; };
   await init();
   let sess = null;
   // .potato petname layer (ROADMAP Phase 4): DISPLAY-only. Rewrites known <base32>.onion hosts to their
@@ -103,6 +194,7 @@ metadata</textarea>
         } catch (_) { /* corrupt cache: rebuild below */ }
       }
     }
+    status("busy", "downloading tables once...");
     const [d, k] = await Promise.all([bytes("/records"), bytes("/kw/records")]);
     sess = new KeywordSession(d, k, crypto.getRandomValues(new Uint8Array(64)), ver);
     await saveHints();
@@ -112,11 +204,14 @@ metadata</textarea>
   async function privateSearch(q) {
     if ((await version()) !== sess.version()) await connect(true);   // server re-crawled: old hints are stale
     const out = [];
-    for (let i = 0, n = sess.start(q); i < n; i++) {
+    const nk = sess.start(q);
+    for (let i = 0; i < nk; i++) {
+      progress(i / (nk + 1));
       const b = sess.kw_begin(i, seed()); await saveHints();
       sess.kw_finish(await post("/kw/answer", b));
     }
     for (let j = 0, n = sess.plan_docs(seed()); j < n; j++) {
+      progress((nk + (j + 1) / (n + 1)) / (nk + 1));
       const b = sess.doc_begin(j); await saveHints();
       const r = sess.doc_finish(await post("/answer", b));
       if (r) out.push(r);
@@ -127,56 +222,87 @@ metadata</textarea>
 
   // Wipe the whole cache (every endpoint's hints) and the in-memory session.
   $("forget").onclick = () => {
-    sess = null; $("q").disabled = true; $("go").disabled = true; $("results").textContent = "";
+    sess = null; $("q").disabled = true; $("go").disabled = true; $("results").textContent = ""; $("meta").textContent = "";
+    status("idle", "not connected");
     const del = indexedDB.deleteDatabase("asac");
     del.onsuccess = () => { $("loadOut").textContent = "hint cache deleted from this device"; };
     del.onerror = () => { $("loadOut").textContent = "could not delete the hint cache: " + del.error; };
     del.onblocked = () => { $("loadOut").textContent = "close other ASAC tabs to finish deleting the cache"; };
   };
 
-  $("load").onclick = async () => {
+  async function doConnect() {
+    status("busy", "connecting...");
     $("loadOut").textContent = "connecting...";
     try {
       $("loadOut").textContent = await connect(false);
       $("q").disabled = false; $("go").disabled = false;
-    } catch (e) { $("loadOut").textContent = "error: " + (e.message || e); }
-  };
+      status("ok", "private search ready");
+      $("q").focus();
+    } catch (e) {
+      $("loadOut").textContent = "error: " + (e.message || e);
+      status("err", "offline - check Settings");
+    }
+  }
+  $("load").onclick = doConnect;
+  $("openSettings").onclick = () => { $("settings").open = true; $("settings").scrollIntoView({ behavior: "smooth" }); };
+
   const runSearch = async () => {
-    if (!sess) { $("results").textContent = "click Connect first"; return; }
-    $("results").textContent = "searching privately...";
+    if (!sess) { $("meta").textContent = "not connected yet - open Settings and press Connect"; return; }
+    const q = $("q").value.trim();
+    if (!q) return;
+    document.body.classList.add("searched");
+    $("go").disabled = true; $("results").textContent = ""; $("meta").textContent = "searching privately...";
+    progress(0);
     const t0 = performance.now();
     let lines;
-    // A used-up table is re-downloaded alone (the small document table, rarely the large keyword one), then the
-    // search is retried; up to 2 refreshes, since both tables can run out in one search.
-    for (let attempt = 0; ; attempt++) {
-      try { lines = await privateSearch($("q").value); break; }
-      catch (e) {
-        const msg = String(e.message || e);
-        const table = msg.startsWith("docs hint") ? "docs" : msg.startsWith("kw hint") ? "kw" : null;
-        if (!table || attempt >= 2) { $("results").textContent = "error: " + msg; return; }
-        const w = await bytes(table === "docs" ? "/records" : "/kw/records");
-        const fresh = crypto.getRandomValues(new Uint8Array(32));
-        if (table === "docs") sess.refresh_docs(w, fresh); else sess.refresh_kw(w, fresh);
-        await saveHints();
-        $("loadOut").textContent = `${table} hints used up; re-downloaded ${(w.length / 1024).toFixed(1)} KB`;
+    try {
+      // A used-up table is re-downloaded alone (the small document table, rarely the large keyword one), then the
+      // search is retried; up to 2 refreshes, since both tables can run out in one search.
+      for (let attempt = 0; ; attempt++) {
+        try { lines = await privateSearch(q); break; }
+        catch (e) {
+          const msg = String(e.message || e);
+          const table = msg.startsWith("docs hint") ? "docs" : msg.startsWith("kw hint") ? "kw" : null;
+          if (!table || attempt >= 2) { $("meta").textContent = "error: " + msg; status("err", "search failed"); return; }
+          const w = await bytes(table === "docs" ? "/records" : "/kw/records");
+          const fresh = crypto.getRandomValues(new Uint8Array(32));
+          if (table === "docs") sess.refresh_docs(w, fresh); else sess.refresh_kw(w, fresh);
+          await saveHints();
+          $("loadOut").textContent = `${table} hints used up; re-downloaded ${(w.length / 1024).toFixed(1)} KB`;
+        }
       }
-    }
+    } finally { progress(null); $("go").disabled = false; }
+    status("ok", "private search ready");
     const took = ((performance.now() - t0) / 1000).toFixed(2);
-    if (!lines.length) { $("results").textContent = `no results (${took} s)`; return; }
+    if (!lines.length) {
+      $("meta").textContent = `searched privately in ${took} s`;
+      $("results").innerHTML = `<div class="empty">No results for <b>${esc(q)}</b>.</div>`;
+      return;
+    }
+    $("meta").textContent = `${lines.length} result${lines.length === 1 ? "" : "s"} in ${took} s, fetched privately`;
     $("results").innerHTML = lines.map(r => {
       const [t, u, s] = r.split("\t");
       // href keeps the real .onion (wire address unchanged); the displayed host shows the .potato petname.
-      return `<div class="res"><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`
-           + `<div class="u">${esc(potato(u))}</div><div class="s">${esc(potato(s))}</div></div>`;
-    }).join("") + `<div class="u">${lines.length} result(s), ${took} s</div>`;
+      return `<div class="res"><div class="u">${esc(potato(u))}</div>`
+           + `<a href="${safeHref(u)}" target="_blank" rel="noopener noreferrer">${esc(t || u)}</a>`
+           + `<div class="s">${esc(potato(s))}</div></div>`;
+    }).join("");
   };
-  $("go").onclick = runSearch;
-  $("q").addEventListener("keydown", e => { if (e.key === "Enter") runSearch(); });
+  $("searchForm").addEventListener("submit", e => { e.preventDefault(); runSearch(); });
+  document.addEventListener("keydown", e => {
+    if (e.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
+      e.preventDefault(); $("q").focus();
+    }
+  });
 
   $("decoy").onclick = () =>
     $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value | 0)) || "(no terms)";
   $("delay").onclick = () =>
     $("delayOut").textContent = cover_delay_secs(parseFloat($("rate").value), seed()).toFixed(3) + " s";
+
+  // auto-connect: restores cached hints, or downloads the tables once; ?q=term searches right away
+  const startQ = new URLSearchParams(location.search).get("q");
+  doConnect().then(() => { if (startQ && sess) { $("q").value = startQ; runSearch(); } });
 </script>
 </body>
 </html>
