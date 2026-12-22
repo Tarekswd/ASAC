@@ -205,7 +205,7 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
         let (cover, handle, up, copy) = (cover.clone(), rt.handle().clone(), upstream.clone(), copy.clone());
         let (wake, allowed, active) = (wake.clone(), allowed.clone(), active.clone());
         thread::spawn(move || {
-            let ctx = Ctx { cover: &cover, rt: &handle, upstream: up.as_deref(), copy: &copy, wake: &wake, port, allowed: &allowed };
+            let ctx = Ctx { cover: &cover, rt: &handle, upstream: up.as_deref(), copy: &copy, wake: &wake, allowed: &allowed };
             if let Err(e) = handle_conn(conn, &ctx) {
                 eprintln!("request failed: {}", e.kind()); // the kind only: no path, body, or address
             }
@@ -296,15 +296,15 @@ struct Ctx<'a> {
     upstream: Option<&'a str>,
     copy: &'a NymCopy,
     wake: &'a Notify,
-    port: u16,
     allowed: &'a [String],
 }
 
 /// Who may call: `Ok(Some(origin))` for an allowed browser page (echo it in CORS), `Ok(None)` for a local tool
-/// (no `Origin`), `Err` for any other web page or a foreign `Host` (DNS rebinding).
-fn caller(req: &Head, port: u16, allowed: &[String]) -> Result<Option<String>, ()> {
+/// (no `Origin`), `Err` for any other web page or a `Host` that is not 127.0.0.1/localhost (DNS rebinding).
+fn caller(req: &Head, allowed: &[String]) -> Result<Option<String>, ()> {
     if let Some(h) = &req.host {
-        if *h != format!("127.0.0.1:{port}") && *h != format!("localhost:{port}") {
+        let name = h.rsplit_once(':').map_or(h.as_str(), |(n, _)| n);
+        if name != "127.0.0.1" && name != "localhost" {
             return Err(());
         }
     }
@@ -316,7 +316,7 @@ fn caller(req: &Head, port: u16, allowed: &[String]) -> Result<Option<String>, (
 }
 
 fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
-    let Ctx { cover, rt, upstream, copy, wake, port, allowed } = *ctx;
+    let Ctx { cover, rt, upstream, copy, wake, allowed } = *ctx;
     conn.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -331,7 +331,7 @@ fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
         buf.extend_from_slice(&chunk[..n]);
     };
     let Some(req) = parse_head(&buf[..end]) else { return Err(io::ErrorKind::InvalidData.into()) };
-    let Ok(cors) = caller(&req, port, allowed) else {
+    let Ok(cors) = caller(&req, allowed) else {
         return respond(&mut conn, None, "403 Forbidden", b"");
     };
     let cors = cors.as_deref();
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn only_the_app_and_listed_pages_may_call_the_proxy() {
         let allowed: Vec<String> = APP_ORIGINS.iter().map(|o| o.to_string()).chain(["http://127.0.0.1:8100".into()]).collect();
-        let who = |head: &str| caller(&parse_head(head.as_bytes()).unwrap(), 8099, &allowed);
+        let who = |head: &str| caller(&parse_head(head.as_bytes()).unwrap(), &allowed);
         assert_eq!(who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\n\r\n"), Ok(None), "local tool");
         assert_eq!(
             who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nOrigin: http://tauri.localhost\r\n\r\n"),

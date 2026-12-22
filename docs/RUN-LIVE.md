@@ -232,3 +232,12 @@ and list the services in `ASAC_NYM_SERVICES` or `asac-services.txt` beside the e
 | Killed desktop app | its `asac-nym` proxy exits within 3 s (stdin pipe) |
 | Search over Nym | **not verifiable today**: the mixnet delivered ~18% of packets (in-process live test: 49 of 274 reached the service, 26 of 49 replies returned). The commit before the fixes fails the same way; Nym's own no-SURB self-roundtrip passes. Re-run when delivery recovers |
 | Service reload after the corpus change | first attempt: `/kw/records: bad records` (3.4 MB cut off while the restarted onion settled); the service keeps its old tables and retries every 60 s (retry not observed: stack stopped) |
+
+### Resend + second full run (2026-12-22, night)
+
+| Check | Result |
+|---|---|
+| Fetch resends every 15 s while waiting (`RESEND`) | unit test passes; live in-process search over Nym OK in 14.5 s (2 real packets, no resend needed: delivery had recovered) |
+| Windows proxy -> 2 WSL services, full search | `tor`: 16 ids in 49.8 s (service #0 silent, failover to #1), 2 docs byte-equal in 1.9 s / 1.1 s |
+| Bug found: bridge refused the proxy's relayed requests | the proxy forwards the browser's `Host: 127.0.0.1:<proxy port>`; the bridge only took its own port -> 403. Fixed: `Host` must name 127.0.0.1/localhost, any port (rebinding pages send their own host name, still refused) |
+| Corpus change -> 409 | **not verified**: both services reloaded the new tables, then answered no real requests (504), and later no packets at all (a fresh proxy received 0). Open question: the service sends replies one by one and `send_reply` waits on a bounded channel, so a stuck reply (e.g. to a killed client) may stall all replies. Next: reproduce on a fresh stack by killing one client mid-run |

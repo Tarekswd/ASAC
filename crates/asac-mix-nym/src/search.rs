@@ -43,6 +43,9 @@ pub const ANSWER_MAX: usize = REPLY - 4 - 4 - 16;
 /// in reserve and only spends below it to re-request more, so with fewer per packet replies stall on 10 s
 /// re-requests (seen live: 1 SURB/packet timed out).
 pub const SURBS: u32 = 12;
+/// While a fetch waits, its request is sent again this often: the mixnet can lose a packet (seen live: ~80% loss
+/// on a bad day), and resending the same batch reveals nothing new. Duplicate replies are ignored.
+pub const RESEND: Duration = Duration::from_secs(15);
 /// Table bytes per download chunk: REPLY minus frame length, id, version and total.
 pub const CHUNK: usize = REPLY - 4 - 4 - 16 - 4;
 
@@ -321,17 +324,57 @@ impl CoverClient {
         }
         let (payload, rx) = self.register(&[&[table as u8][..], batch].concat());
         let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
-        self.queue.lock().unwrap().push_back(payload);
-        let got = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok);
+        let got = wait_resending(rx, wait, RESEND, || self.queue.lock().unwrap().push_back(payload.clone())).await;
         self.pending.lock().unwrap().remove(&id);
         let got = got?;
         Some((got.get(..16)?.try_into().ok()?, got[16..].to_vec()))
     }
 }
 
+/// Call `send`, then wait up to `wait` for `rx`, calling `send` again every `every` until a reply comes.
+async fn wait_resending<T>(
+    mut rx: oneshot::Receiver<T>,
+    wait: Duration,
+    every: Duration,
+    mut send: impl FnMut(),
+) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        send();
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(every.min(left), &mut rx).await {
+            Ok(r) => return r.ok(),
+            Err(_) if left <= every => return None,
+            Err(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A lost request is sent again every `every` until the reply arrives; with no reply it gives up at `wait`.
+    #[test]
+    fn fetch_resends_until_a_reply_or_the_deadline() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ms = Duration::from_millis;
+            let (tx, rx) = oneshot::channel::<u8>();
+            tokio::spawn(async move {
+                tokio::time::sleep(ms(250)).await;
+                let _ = tx.send(7);
+            });
+            let mut sends = 0;
+            assert_eq!(wait_resending(rx, ms(2000), ms(100), || sends += 1).await, Some(7));
+            assert!((3..=4).contains(&sends), "resent while waiting: {sends}");
+
+            let (_tx, rx) = oneshot::channel::<u8>();
+            let (mut sends, t0) = (0, std::time::Instant::now());
+            assert_eq!(wait_resending(rx, ms(350), ms(100), || sends += 1).await, None);
+            assert!(t0.elapsed() < ms(600) && sends == 4, "gave up at the deadline after {sends} sends");
+        });
+    }
     use asac_pir::single_server::{preprocess_streaming_keyed, query_begin, query_finish, Params};
 
     fn demo() -> Vec<Vec<u8>> {

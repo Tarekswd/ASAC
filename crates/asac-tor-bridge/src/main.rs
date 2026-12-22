@@ -28,14 +28,15 @@ const MAX_CONNS: usize = 64;
 /// Origins of the desktop app's page (Tauri v2).
 const APP_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
 
-/// Whether the request `head` may be relayed: `Host` (if sent) must be this port on 127.0.0.1/localhost, and
-/// `Origin` (if sent, i.e. a browser page) must be allowed. Same rule as asac-nym's `caller`.
-fn may_relay(head: &str, port: u16, allowed: &[String]) -> bool {
+/// Whether the request `head` may be relayed: `Host` (if sent) must name 127.0.0.1 or localhost (any port: the
+/// asac-nym proxy relays requests addressed to its own port), and `Origin` (if sent, i.e. a browser page) must be
+/// allowed. A DNS-rebinding page always sends its own host name, so it is refused. Same rule as asac-nym's `caller`.
+fn may_relay(head: &str, allowed: &[String]) -> bool {
     head.split("\r\n").skip(1).filter_map(|l| l.split_once(':')).all(|(k, v)| {
         let (k, v) = (k.trim(), v.trim());
         if k.eq_ignore_ascii_case("host") {
-            let v = v.to_ascii_lowercase();
-            v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}")
+            let name = v.rsplit_once(':').map_or(v, |(h, _)| h).to_ascii_lowercase();
+            name == "127.0.0.1" || name == "localhost"
         } else if k.eq_ignore_ascii_case("origin") {
             allowed.iter().any(|a| a == v)
         } else {
@@ -117,10 +118,10 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
 
 /// Bridge one browser connection: check the caller, open the proxy, CONNECT to the onion, then relay both
 /// directions (the head already read goes first).
-fn handle(mut browser: TcpStream, socks: &str, onion_host: &str, onion_port: u16, port: u16, allowed: &[String]) -> io::Result<()> {
+fn handle(mut browser: TcpStream, socks: &str, onion_host: &str, onion_port: u16, allowed: &[String]) -> io::Result<()> {
     browser.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let Some(head) = read_head(&mut browser) else { return Ok(()) };
-    if !may_relay(&String::from_utf8_lossy(&head), port, allowed) {
+    if !may_relay(&String::from_utf8_lossy(&head), allowed) {
         return browser.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
     browser.set_read_timeout(None)?;
@@ -164,7 +165,7 @@ fn main() {
         }
         let (socks, onion_host, allowed, active) = (socks.clone(), onion_host.clone(), allowed.clone(), active.clone());
         thread::spawn(move || {
-            if let Err(e) = handle(stream, &socks, &onion_host, onion_port, port, &allowed) {
+            if let Err(e) = handle(stream, &socks, &onion_host, onion_port, &allowed) {
                 eprintln!("bridge: {}", e.kind()); // the kind only
             }
             active.fetch_sub(1, Ordering::SeqCst);
@@ -179,9 +180,10 @@ mod tests {
     #[test]
     fn only_the_app_and_listed_pages_may_relay() {
         let allowed: Vec<String> = APP_ORIGINS.iter().map(|o| o.to_string()).collect();
-        let ok = |h: &str| may_relay(h, 8098, &allowed);
+        let ok = |h: &str| may_relay(h, &allowed);
         assert!(ok("GET /records HTTP/1.1\r\nHost: 127.0.0.1:8098\r\n\r\n"), "local tool");
         assert!(ok("GET /records HTTP/1.1\r\nHost: localhost:8098\r\nOrigin: tauri://localhost\r\n\r\n"));
+        assert!(ok("GET /records HTTP/1.1\r\nHost: 127.0.0.1:8099\r\n\r\n"), "relayed by the asac-nym proxy");
         assert!(!ok("GET /records HTTP/1.1\r\nHost: 127.0.0.1:8098\r\nOrigin: https://ads.example\r\n\r\n"));
         assert!(!ok("GET /records HTTP/1.1\r\nHost: evil.example:8098\r\n\r\n"), "DNS rebinding");
     }
