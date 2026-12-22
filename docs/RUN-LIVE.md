@@ -241,3 +241,22 @@ and list the services in `ASAC_NYM_SERVICES` or `asac-services.txt` beside the e
 | Windows proxy -> 2 WSL services, full search | `tor`: 16 ids in 49.8 s (service #0 silent, failover to #1), 2 docs byte-equal in 1.9 s / 1.1 s |
 | Bug found: bridge refused the proxy's relayed requests | the proxy forwards the browser's `Host: 127.0.0.1:<proxy port>`; the bridge only took its own port -> 403. Fixed: `Host` must name 127.0.0.1/localhost, any port (rebinding pages send their own host name, still refused) |
 | Corpus change -> 409 | **not verified**: both services reloaded the new tables, then answered no real requests (504), and later no packets at all (a fresh proxy received 0). Open question: the service sends replies one by one and `send_reply` waits on a bounded channel, so a stuck reply (e.g. to a killed client) may stall all replies. Next: reproduce on a fresh stack by killing one client mid-run |
+
+### Does a killed client stall a Nym service? (2026-12-22, 21:21-21:32)
+
+One service (fresh keys, local `asac-pir-httpd` tables, no Tor), two proxies A and B; B killed with `kill -9`, then
+A searched every ~45 s while a temporary env-gated log counted the requests the service answered (reverted after).
+
+| Time | Event | Service had answered |
+|---|---|---|
+| 21:22:48 / 21:23:28 | A search OK 20 s; B search OK 40 s | 86 |
+| 21:23:28 | B killed | 86 |
+| 21:24:58 | A search FAILED (45 s, 504) | 87 |
+| 21:27:01 | A search OK, 78 s | 94 |
+| 21:28:12 | A search OK, 26 s | 99 |
+| 21:29 - 21:32 | A search OK, 4-9 s each (5 searches) | 101 -> 109 |
+
+Result: the service is **not** wedged by a dead client: it kept answering and A's searches recovered to 4-9 s within
+~4 minutes. Right after the kill, replies to A were slow for 2-3 minutes (one failed search, one at 78 s). One run, so
+whether the kill caused that slowdown or ordinary mixnet variance did is not settled. The total stop seen earlier
+the same night (several killed clients plus a table reload) was not reproduced.
