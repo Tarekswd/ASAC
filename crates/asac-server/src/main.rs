@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use arti_client::{TorClient, TorClientConfig};
-use asac_crawler::{crawl, CrawlConfig};
+use asac_crawler::{crawl, CrawlConfig, CrawledDoc};
 use asac_fetch::TorFetcher;
-use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend};
+use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend, Verdict};
 use asac_pir::single_server::{Server, SingleServerDb};
 use asac_pir::{keyword, wire};
 use asac_rank::Authority;
@@ -38,8 +38,33 @@ use tokio::time::timeout;
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::{config::OnionServiceConfigBuilder, handle_rend_requests, HsNickname};
 
-/// No partner hash-match backend in this binary; the keyword/term filters still apply.
+/// No partner hash-match backend in this binary; the operator's `blocklist.txt` terms still apply.
 struct NoKnownIllegal;
+
+/// The content filter: blocked terms are the lines of `blocklist.txt` in the working directory (blanks skipped),
+/// the same format as asac-board's. No file = nothing blocked by term.
+fn content_filter() -> ContentFilter<NoKnownIllegal> {
+    let terms = std::fs::read_to_string("blocklist.txt").unwrap_or_default();
+    terms.lines().map(str::trim).filter(|t| !t.is_empty()).fold(ContentFilter::new(NoKnownIllegal), |f, t| f.block_term(t))
+}
+
+/// Index `docs` and keep only those the filter allows (an index error also drops the page: fail closed). Every
+/// served table (PIR records, keyword table, link authority) is built from this list, so a blocked page is never
+/// served by any route, not just the HTML search.
+fn index_allowed<B: HashMatchBackend>(index: &mut AsacIndex, filter: &ContentFilter<B>, docs: Vec<CrawledDoc>) -> Vec<CrawledDoc> {
+    docs.into_iter()
+        .filter(|d| {
+            match index.add_with_bytes(filter, &d.title, &d.url, &d.text, &d.links.join("\n"), d.body.as_bytes()) {
+                Ok(Verdict::Allow) => true,
+                Ok(Verdict::Block(_)) => false, // reason not logged: it can name the page
+                Err(e) => {
+                    eprintln!("index error: {e}");
+                    false
+                }
+            }
+        })
+        .collect()
+}
 impl HashMatchBackend for NoKnownIllegal {
     fn is_known_illegal(&self, _h: &[u8; 32]) -> bool {
         false
@@ -91,18 +116,10 @@ fn main() -> Result<()> {
     // Persistent index per nickname: survives restarts, and add() upserts by URL so this re-crawl refreshes.
     let index_dir = std::path::PathBuf::from(format!("asac-index-{nickname}"));
     let mut index = AsacIndex::open_or_create(&index_dir)?;
-    let filter = ContentFilter::new(NoKnownIllegal);
-    for d in &docs {
-        index.add_with_bytes(
-            &filter,
-            &d.title,
-            &d.url,
-            &d.text,
-            &d.links.join("\n"),
-            d.body.as_bytes(),
-        )?;
-    }
+    let crawled = docs.len();
+    let docs = index_allowed(&mut index, &content_filter(), docs);
     index.commit()?;
+    eprintln!("{} page(s) passed the content filter ({} blocked)", docs.len(), crawled - docs.len());
 
     // Link-graph authority over the crawl, for ranking v2. Shared + swappable so a re-crawl can refresh it.
     let authority: SharedAuthority = Arc::new(RwLock::new(Arc::new(authority_from(&docs))));
@@ -230,7 +247,7 @@ fn spawn_recrawl(
                 return;
             }
         };
-        let filter = ContentFilter::new(NoKnownIllegal);
+        let filter = content_filter();
         let cfg = CrawlConfig {
             max_pages: 50,
             ..CrawlConfig::default()
@@ -238,19 +255,7 @@ fn spawn_recrawl(
         loop {
             thread::sleep(interval);
             let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
-            let docs = crawl(&fetcher, &seed_refs, &cfg);
-            for d in &docs {
-                if let Err(e) = index.add_with_bytes(
-                    &filter,
-                    &d.title,
-                    &d.url,
-                    &d.text,
-                    &d.links.join("\n"),
-                    d.body.as_bytes(),
-                ) {
-                    eprintln!("re-crawl index error: {e}");
-                }
-            }
+            let docs = index_allowed(&mut index, &filter, crawl(&fetcher, &seed_refs, &cfg));
             if let Err(e) = index.commit() {
                 eprintln!("re-crawl commit error: {e}");
             }
@@ -674,6 +679,29 @@ mod tests {
         assert!(s.contains("Content-Length: 2\r\n"));
         assert!(s.contains("Access-Control-Allow-Origin: *"));
         assert!(s.ends_with("hi"));
+    }
+
+    #[test]
+    fn blocked_pages_never_reach_the_private_search_tables() {
+        let doc = |url: &str, text: &str| CrawledDoc {
+            url: url.into(),
+            title: "t".into(),
+            text: text.into(),
+            links: Vec::new(),
+            body: text.into(),
+            media: Vec::new(),
+        };
+        let filter = ContentFilter::new(NoKnownIllegal).block_term("forbiddenword");
+        let mut index = AsacIndex::new().unwrap();
+        let kept = index_allowed(
+            &mut index,
+            &filter,
+            vec![doc("http://a.example/", "clean page"), doc("http://b.example/", "has forbiddenword in it")],
+        );
+        assert_eq!(kept.len(), 1);
+        let pir = PirCorpus::from_docs(&kept);
+        assert!(pir.records.iter().all(|r| !String::from_utf8_lossy(r).contains("forbiddenword")));
+        assert!(pir.records.iter().any(|r| String::from_utf8_lossy(r).contains("clean page")));
     }
 
     #[test]

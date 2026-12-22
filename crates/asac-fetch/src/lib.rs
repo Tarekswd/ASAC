@@ -259,14 +259,16 @@ fn dechunk(mut s: &[u8]) -> Vec<u8> {
 
 /// Decompress a body per its `Content-Encoding` (`gzip`/`deflate`); other encodings (incl. `br`/`zstd`) and
 /// identity pass through unchanged. On any decode error the original bytes are returned rather than lost.
+/// The decoded size is capped at [`MAX_RESPONSE`] too: a few MiB of gzip can expand to gigabytes (a "gzip bomb"),
+/// which would exhaust the crawling server's memory.
 ///
 /// shortcut: handles gzip and deflate (the common two over Tor); brotli/zstd are passed through undecoded —
 /// add them if a target needs them.
 fn decompress(body: &[u8], encoding: &str) -> Vec<u8> {
     use std::io::Read;
-    let read_all = |mut r: Box<dyn Read>| -> Option<Vec<u8>> {
+    let read_all = |r: Box<dyn Read>| -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        r.read_to_end(&mut out).ok().map(|_| out)
+        r.take(MAX_RESPONSE).read_to_end(&mut out).ok().map(|_| out)
     };
     match encoding {
         "gzip" | "x-gzip" => {
@@ -354,6 +356,20 @@ mod tests {
         let p = parse_response(raw);
         assert_eq!(p.status, 404);
         assert_eq!(p.body, "nope");
+    }
+
+    #[test]
+    fn gzip_bomb_is_cut_at_the_response_cap() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..(MAX_RESPONSE / (1 << 20) + 4) {
+            enc.write_all(&zeros).unwrap(); // decodes to 4 MiB past the cap
+        }
+        let bomb = enc.finish().unwrap();
+        assert!((bomb.len() as u64) < MAX_RESPONSE / 100, "small on the wire");
+        assert_eq!(decompress(&bomb, "gzip").len() as u64, MAX_RESPONSE);
     }
 
     #[test]

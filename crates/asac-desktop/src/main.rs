@@ -51,6 +51,8 @@ fn start_proxy(cache: &std::path::Path) -> Result<Child, String> {
     // "-": no Tor upstream; the tables are downloaded over Nym too, and kept in `cache` between runs.
     let mut cmd = Command::new(&bin);
     cmd.args(["proxy", PORT, &services()?, "-", RATE]).arg(cache);
+    // The proxy exits when this pipe closes, which the OS does even if the app is killed (no orphaned proxy).
+    cmd.env("ASAC_EXIT_WITH_PARENT", "1").stdin(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -63,14 +65,27 @@ fn start_proxy(cache: &std::path::Path) -> Result<Child, String> {
 /// The running proxy; `None` once the app is shutting down (the supervisor then stops restarting it).
 struct Proxy(Arc<Mutex<Option<Child>>>);
 
+/// Wait before restarting a proxy that ran for `lived`: 3 s after a normal run, doubling (to 60 s) while it keeps
+/// dying within a minute, e.g. when its port is taken; each start opens a new Nym connection.
+fn restart_delay(lived: Duration, last: Duration) -> Duration {
+    if lived >= Duration::from_secs(60) { Duration::from_secs(3) } else { (last * 2).clamp(Duration::from_secs(3), Duration::from_secs(60)) }
+}
+
 /// Keep the proxy running: it exits when its Nym stream dies, and a restart is cheap (tables are cached).
 fn supervise(slot: Arc<Mutex<Option<Child>>>, cache: PathBuf) {
+    let (mut started, mut delay) = (std::time::Instant::now(), Duration::ZERO);
     loop {
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(1));
         let mut guard = slot.lock().unwrap();
         let Some(child) = guard.as_mut() else { return }; // shutting down
         if let Ok(Some(status)) = child.try_wait() {
-            eprintln!("asac-desktop: proxy exited ({status}); restarting");
+            delay = restart_delay(started.elapsed(), delay);
+            eprintln!("asac-desktop: proxy exited ({status}); restarting in {}s", delay.as_secs());
+            drop(guard);
+            std::thread::sleep(delay);
+            let mut guard = slot.lock().unwrap();
+            let Some(child) = guard.as_mut() else { return }; // app closed while waiting
+            started = std::time::Instant::now();
             match start_proxy(&cache) {
                 Ok(fresh) => *child = fresh,
                 Err(e) => {
@@ -112,7 +127,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_services;
+    use super::{parse_services, restart_delay};
+    use std::time::Duration;
+
+    #[test]
+    fn a_proxy_that_keeps_dying_is_restarted_more_slowly() {
+        let s = Duration::from_secs;
+        assert_eq!(restart_delay(s(1), Duration::ZERO), s(3));
+        assert_eq!(restart_delay(s(1), s(3)), s(6));
+        assert_eq!(restart_delay(s(1), s(48)), s(60), "capped");
+        assert_eq!(restart_delay(s(600), s(60)), s(3), "a long run resets the delay");
+    }
 
     #[test]
     fn service_list_accepts_commas_newlines_and_comments() {

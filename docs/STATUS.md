@@ -124,6 +124,12 @@ Ordered by how much it blocks an honest "private" claim:
    and title (they let anyone move the title/body boundary of a signed post). Remaining: with very repetitive
    searches a lookup can still run out of hints before the scheduled refresh; that result is then lost (the
    search keeps its shape).
+11. **Second audit 2026-12-22 — fixed.** (a) The private-search tables were built from every crawled page, so a page
+   the content filter blocked was still served by `/records` and `/answer`; now every served table is built only from
+   pages the filter allows, and asac-server reads blocked terms from `blocklist.txt` in its working directory (it
+   had none before). (b) A gzip "bomb" could make the crawler expand a few MiB into gigabytes and crash the server;
+   decoded bodies are now capped at 8 MiB too. (c) A killed desktop app left its Nym proxy running; the proxy now
+   exits when the app's pipe closes, and a proxy that keeps dying is restarted with a growing delay (3 s to 60 s).
 
 ## 7. Deletable local build artifacts
 

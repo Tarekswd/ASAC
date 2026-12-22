@@ -139,6 +139,15 @@ fn http_get(upstream: &str, path: &str) -> Result<Vec<u8>, String> {
 type NymCopy = Arc<RwLock<Option<(String, Vec<u8>, Vec<u8>)>>>;
 
 fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, cache: Option<PathBuf>) -> Result<(), String> {
+    // Started by the desktop app (`ASAC_EXIT_WITH_PARENT=1`, stdin a pipe from it): exit when that pipe closes, so
+    // a killed or crashed app never leaves cover traffic running. Opt-in: a service manager may give stdin /dev/null.
+    if std::env::var_os("ASAC_EXIT_WITH_PARENT").is_some() {
+        thread::spawn(|| {
+            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+            eprintln!("parent app gone; exiting");
+            std::process::exit(0);
+        });
+    }
     let services: Vec<Recipient> = services
         .split(',')
         .map(|a| a.trim().parse().map_err(|e| format!("bad service address: {e}")))
