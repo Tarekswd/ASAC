@@ -543,6 +543,15 @@ impl PendingQuery {
     }
 }
 
+/// An index batch with the shape of a real query (one uniformly random index per chunk) that fetches nothing,
+/// for when [`query_begin`] returns `None`: sending it instead of stopping keeps a search's request count and
+/// shape independent of which records ran out of hints. `noise` is fresh secret randomness, 4 bytes per chunk
+/// (`None` if shorter). A real batch's per-chunk offsets are PRF outputs, so the server cannot tell the two apart.
+pub fn fake_indices(sqrt_n: usize, noise: &[u8]) -> Option<Vec<usize>> {
+    let (words, _) = noise.get(..4 * sqrt_n)?.as_chunks::<4>();
+    Some(words.iter().enumerate().map(|(c, w)| c * sqrt_n + u32::from_le_bytes(*w) as usize % sqrt_n).collect())
+}
+
 /// First half of a private fetch: consume the hints selecting record `i` and return the [`PendingQuery`] (the
 /// index batch to send plus the secrets to finish). `None` when the hint pool is exhausted (raise [`Params`],
 /// or re-preprocess). Pair with [`query_finish`]; [`query`] does both at once when the server is local.
@@ -636,6 +645,15 @@ pub fn logical_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_batch_has_one_in_range_index_per_chunk() {
+        let noise: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(37)).collect();
+        let f = fake_indices(16, &noise).unwrap();
+        assert_eq!(f.len(), 16);
+        assert!(f.iter().enumerate().all(|(c, &i)| i / 16 == c), "{f:?}");
+        assert!(fake_indices(16, &noise[..63]).is_none(), "too little noise");
+    }
 
     fn db(n: usize) -> SingleServerDb {
         let records: Vec<Vec<u8>> = (0..n).map(|k| format!("record-{k:03}").into_bytes()).collect();

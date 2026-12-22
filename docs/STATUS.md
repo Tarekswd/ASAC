@@ -114,6 +114,16 @@ Ordered by how much it blocks an honest "private" claim:
    client got a *Forget this device* button (the cached hints can reveal past searches to someone with the profile).
 9. **Legal gate (Phase 3)** — partner organization and counsel still open; external review pending
    before continuing.
+10. **Audit 2026-12-22 — fixed.** (a) The local Nym proxy and Tor bridge answered any web page (`CORS *`): a site
+   could detect ASAC and time the user's searches. Now only the desktop app's page and `ASAC_ALLOWED_ORIGINS` may
+   call them, `Host` must be localhost (DNS rebinding), connections are capped. (b) Hint exhaustion was visible to
+   the server: PIR-SECURITY O9. (c) Nym answers now carry the corpus version; after a re-crawl the proxy refuses
+   stale answers (409) instead of passing on garbage, and re-downloads at once (wire change: upgrade services and proxies together). (d) Results are no longer links
+   (in a non-Tor browser a click shows the site your IP; in the app links did nothing): a Copy button instead.
+   (e) Board: 32 KiB posts, a 50 MB moderation queue cap, 10 s read timeout, and newlines are refused in handle
+   and title (they let anyone move the title/body boundary of a signed post). Remaining: with very repetitive
+   searches a lookup can still run out of hints before the scheduled refresh; that result is then lost (the
+   search keeps its shape).
 
 ## 7. Deletable local build artifacts
 

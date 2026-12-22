@@ -9,8 +9,9 @@
 //! What each party learns: the network sees uniform Sphinx packets at a fixed rate; the service sees PIR index
 //! batches (which hide the record, see asac-pir) and cover, from an anonymous SURB sender.
 //!
-//! Wire (inside the frame): request `[id:u32][table:u8][index batch]`, cover = empty; reply `[id:u32][answer]`,
-//! cover reply = empty. Table download: request `[id][2 + table][chunk:u32]`, reply
+//! Wire (inside the frame): request `[id:u32][table:u8][index batch]`, cover = empty; reply
+//! `[id:u32][version:16][answer]`, cover reply = empty. The corpus version in every answer lets the client notice
+//! that the service has re-crawled since the client built its hints (the answer would then decode to garbage). Table download: request `[id][2 + table][chunk:u32]`, reply
 //! `[id][version:16][total:u32][chunk bytes]` ([`CHUNK`] bytes of the table's `wire::encode_records` form).
 //! Chunk requests ride ticks that would otherwise be cover, so downloading changes nothing an observer sees.
 //!
@@ -33,8 +34,10 @@ use tokio::sync::oneshot;
 
 /// Request frame size (an index batch for sqrt(n) <= 254 fits).
 pub const PACKET: usize = 1024;
-/// Reply frame size: fits a keyword bucket (584 B) or a document record (<= 1016 B).
+/// Reply frame size: fits a keyword bucket (584 B) or a document record (<= [`ANSWER_MAX`] B).
 pub const REPLY: usize = 1024;
+/// Largest PIR answer that fits a reply: REPLY minus frame length, id and version.
+pub const ANSWER_MAX: usize = REPLY - 4 - 4 - 16;
 /// Reply SURBs attached to every packet, real or cover, so the two look the same to the service's gateway too.
 /// Must exceed nym client-core's `minimum_reply_surb_storage_threshold` (10): the replying side keeps that many
 /// in reserve and only spends below it to re-request more, so with fewer per packet replies stall on 10 s
@@ -69,7 +72,7 @@ impl Tables {
     /// Build both tables. Records are truncated to fit [`REPLY`] and padded to a perfect square >= 64.
     pub fn from_records(records: &[Vec<u8>]) -> (Self, Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let mut docs: Vec<Vec<u8>> =
-            records.iter().map(|r| r[..r.len().min(REPLY - 8)].to_vec()).collect();
+            records.iter().map(|r| r[..r.len().min(ANSWER_MAX)].to_vec()).collect();
         docs.resize(keyword::perfect_square_at_least(docs.len().max(keyword::MIN_BUCKETS)), Vec::new());
         let kw = keyword::table_from_records(&docs);
         (Self::from_tables(&docs, &kw), docs, kw)
@@ -88,7 +91,7 @@ impl Tables {
         }
     }
 
-    /// The reply payload for a request payload: `[id][answer]`, or empty for cover or anything malformed
+    /// The reply payload for a request payload: `[id][version][answer]`, or empty for cover or anything malformed
     /// (the batch is untrusted; `wire::decode_indices` bounds-checks it before `Server::answer`).
     pub fn answer(&self, payload: &[u8]) -> Vec<u8> {
         if payload.len() < 5 {
@@ -101,7 +104,7 @@ impl Tables {
             _ => return Vec::new(),
         };
         match wire::decode_indices(&payload[5..], pir.n) {
-            Ok(idx) => [&payload[..4], &Server::new(&pir.db).answer(&idx)[..]].concat(),
+            Ok(idx) => [&payload[..4], &self.version[..], &Server::new(&pir.db).answer(&idx)[..]].concat(),
             Err(_) => Vec::new(),
         }
     }
@@ -309,9 +312,10 @@ impl CoverClient {
         (out.len() == total).then_some((version, out))
     }
 
-    /// Fetch the server's PIR answer for `batch` (wire-encoded indices) from `table`. The request rides the next
-    /// free Poisson tick in place of a cover packet. `None` on timeout.
-    pub async fn fetch(&self, table: Table, batch: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    /// Fetch the server's PIR answer for `batch` (wire-encoded indices) from `table`, with the corpus version it
+    /// was computed on. The request rides the next free Poisson tick in place of a cover packet. `None` on
+    /// timeout or a malformed reply.
+    pub async fn fetch(&self, table: Table, batch: &[u8], wait: Duration) -> Option<([u8; 16], Vec<u8>)> {
         if 5 + batch.len() + 4 > PACKET {
             return None; // too big for one packet: queueing it would kill the send loop
         }
@@ -320,7 +324,8 @@ impl CoverClient {
         self.queue.lock().unwrap().push_back(payload);
         let got = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok);
         self.pending.lock().unwrap().remove(&id);
-        got
+        let got = got?;
+        Some((got.get(..16)?.try_into().ok()?, got[16..].to_vec()))
     }
 }
 
@@ -346,8 +351,9 @@ mod tests {
         let payload = [&7u32.to_le_bytes()[..], &[Table::Docs as u8], &batch].concat();
         let reply = t.answer(&payload);
         assert_eq!(&reply[..4], &7u32.to_le_bytes());
+        assert_eq!(&reply[4..20], &t.version[..], "every answer names its corpus version");
         let want = Server::new(&SingleServerDb::from_records(&docs)).answer(&[0, 9]);
-        assert_eq!(&reply[4..], &want[..]);
+        assert_eq!(&reply[20..], &want[..]);
         assert!(frame(&reply, REPLY).is_some());
         assert!(t.answer(&[]).is_empty(), "cover");
         assert!(t.answer(&[1, 0, 0, 0, 9, 1, 0, 0, 0]).is_empty(), "bad table");
@@ -421,13 +427,13 @@ mod tests {
             let t0 = std::time::Instant::now();
             let (bucket, fp) = keyword::locate("onion", kw.len());
             let q = query_begin(&mut kh, bucket).unwrap();
-            let Some(ans) = cover.fetch(Table::Keywords, &wire::encode_indices(q.indices()), wait).await else {
+            let Some((_, ans)) = cover.fetch(Table::Keywords, &wire::encode_indices(q.indices()), wait).await else {
                 panic!("keyword reply timed out. client: {}; service: {}", cover.sent, svc_stats);
             };
             let ids = keyword::find(&query_finish(&mut kh, q, &ans), &fp).expect("term present");
             assert_eq!(ids, vec![0]);
             let q = query_begin(&mut dh, ids[0] as usize).unwrap();
-            let Some(ans) = cover.fetch(Table::Docs, &wire::encode_indices(q.indices()), wait).await else {
+            let Some((_, ans)) = cover.fetch(Table::Docs, &wire::encode_indices(q.indices()), wait).await else {
                 panic!("doc reply timed out. client: {}; service: {}", cover.sent, svc_stats);
             };
             let rec = query_finish(&mut dh, q, &ans);

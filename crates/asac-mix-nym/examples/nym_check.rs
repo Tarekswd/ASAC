@@ -11,7 +11,7 @@ use asac_pir::{keyword, wire};
 
 fn http(addr: &str, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let mut s = TcpStream::connect(addr).expect("connect proxy");
-    write!(s, "{method} {path} HTTP/1.0\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    write!(s, "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
     s.write_all(body).unwrap();
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).unwrap();

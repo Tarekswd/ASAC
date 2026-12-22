@@ -9,13 +9,54 @@
 //!   asac-tor-bridge <listen_port> <onion-host.onion> [onion_port=80] [tor_socks=127.0.0.1:9050]
 //! and point the wasm client's endpoint at http://127.0.0.1:<listen_port>.
 //!
-//! shortcut: no auth, no HTTP parsing (pure byte relay); fine for a single-user localhost bridge. The live
+//! Callers: like asac-nym's proxy, only the desktop app's page and the origins in `ASAC_ALLOWED_ORIGINS`
+//! (comma-separated) may use the bridge from a browser; another `Origin`, or a `Host` that is not this port on
+//! 127.0.0.1/localhost (DNS rebinding), gets 403 before anything reaches Tor. The server answers one request per
+//! connection (`Connection: close`), so checking each connection's request head covers every request.
+//! shortcut: no auth beyond that, and no HTTP parsing past the head; fine for a single-user localhost bridge. The live
 //! onion leg needs a running Tor and an onion server exposing the PIR routes - not exercised by the tests here,
 //! which cover the SOCKS5 client and the relay against a local fake proxy.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
+
+/// Open browser connections relayed at once; more are dropped.
+const MAX_CONNS: usize = 64;
+/// Origins of the desktop app's page (Tauri v2).
+const APP_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
+
+/// Whether the request `head` may be relayed: `Host` (if sent) must be this port on 127.0.0.1/localhost, and
+/// `Origin` (if sent, i.e. a browser page) must be allowed. Same rule as asac-nym's `caller`.
+fn may_relay(head: &str, port: u16, allowed: &[String]) -> bool {
+    head.split("\r\n").skip(1).filter_map(|l| l.split_once(':')).all(|(k, v)| {
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("host") {
+            let v = v.to_ascii_lowercase();
+            v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}")
+        } else if k.eq_ignore_ascii_case("origin") {
+            allowed.iter().any(|a| a == v)
+        } else {
+            true
+        }
+    })
+}
+
+/// Read the request head (up to the blank line); `None` if the connection closes first or it exceeds 16 KiB.
+fn read_head(conn: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = conn.read(&mut chunk).ok()?;
+        if n == 0 || buf.len() > 16 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(buf)
+}
 
 /// Perform a SOCKS5 no-auth CONNECT to `host:port` over an already-open proxy stream (RFC 1928).
 fn socks5_connect(proxy: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
@@ -24,7 +65,7 @@ fn socks5_connect(proxy: &mut TcpStream, host: &str, port: u16) -> io::Result<()
     let mut sel = [0u8; 2];
     proxy.read_exact(&mut sel)?;
     if sel != [0x05, 0x00] {
-        return Err(io::Error::new(io::ErrorKind::Other, "socks5: no-auth not accepted"));
+        return Err(io::Error::other("socks5: no-auth not accepted"));
     }
     // CONNECT request with a domain name (ATYP=3): the proxy resolves it (Tor resolves .onion itself)
     proxy.write_all(&connect_request(host, port))?;
@@ -32,7 +73,7 @@ fn socks5_connect(proxy: &mut TcpStream, host: &str, port: u16) -> io::Result<()
     let mut head = [0u8; 4];
     proxy.read_exact(&mut head)?;
     if head[1] != 0x00 {
-        return Err(io::Error::new(io::ErrorKind::Other, format!("socks5 connect failed: rep={}", head[1])));
+        return Err(io::Error::other(format!("socks5 connect failed: rep={}", head[1])));
     }
     let addr_len = match head[3] {
         0x01 => 4,
@@ -42,7 +83,7 @@ fn socks5_connect(proxy: &mut TcpStream, host: &str, port: u16) -> io::Result<()
             proxy.read_exact(&mut l)?;
             l[0] as usize
         }
-        other => return Err(io::Error::new(io::ErrorKind::Other, format!("socks5: bad atyp {other}"))),
+        other => return Err(io::Error::other(format!("socks5: bad atyp {other}"))),
     };
     let mut discard = vec![0u8; addr_len + 2]; // bound addr + port
     proxy.read_exact(&mut discard)?;
@@ -74,12 +115,20 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
     let _ = to.shutdown(Shutdown::Write);
 }
 
-/// Bridge one browser connection: open the proxy, CONNECT to the onion, then relay both directions.
-fn handle(browser: TcpStream, socks: &str, onion_host: &str, onion_port: u16) -> io::Result<()> {
+/// Bridge one browser connection: check the caller, open the proxy, CONNECT to the onion, then relay both
+/// directions (the head already read goes first).
+fn handle(mut browser: TcpStream, socks: &str, onion_host: &str, onion_port: u16, port: u16, allowed: &[String]) -> io::Result<()> {
+    browser.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let Some(head) = read_head(&mut browser) else { return Ok(()) };
+    if !may_relay(&String::from_utf8_lossy(&head), port, allowed) {
+        return browser.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    browser.set_read_timeout(None)?;
     let mut proxy = TcpStream::connect(socks.to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::Other, "bad socks addr")
+        io::Error::other("bad socks addr")
     })?)?;
     socks5_connect(&mut proxy, onion_host, onion_port)?;
+    proxy.write_all(&head)?;
     let (b2, p2) = (browser.try_clone()?, proxy.try_clone()?);
     let up = thread::spawn(move || pipe(b2, p2)); // browser -> onion
     pipe(proxy, browser); // onion -> browser
@@ -99,12 +148,26 @@ fn main() {
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind 127.0.0.1");
     eprintln!("asac-tor-bridge: 127.0.0.1:{port} -> [{socks}] -> {onion_host}:{onion_port}");
+    let allowed: Arc<Vec<String>> = Arc::new(
+        APP_ORIGINS
+            .iter()
+            .map(|o| o.to_string())
+            .chain(std::env::var("ASAC_ALLOWED_ORIGINS").unwrap_or_default().split(',').map(|o| o.trim().to_string()))
+            .filter(|o| !o.is_empty())
+            .collect(),
+    );
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        let (socks, onion_host) = (socks.clone(), onion_host.clone());
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (socks, onion_host, allowed, active) = (socks.clone(), onion_host.clone(), allowed.clone(), active.clone());
         thread::spawn(move || {
-            if let Err(e) = handle(stream, &socks, &onion_host, onion_port) {
-                eprintln!("bridge: {e}");
+            if let Err(e) = handle(stream, &socks, &onion_host, onion_port, port, &allowed) {
+                eprintln!("bridge: {}", e.kind()); // the kind only
             }
+            active.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -112,6 +175,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_app_and_listed_pages_may_relay() {
+        let allowed: Vec<String> = APP_ORIGINS.iter().map(|o| o.to_string()).collect();
+        let ok = |h: &str| may_relay(h, 8098, &allowed);
+        assert!(ok("GET /records HTTP/1.1\r\nHost: 127.0.0.1:8098\r\n\r\n"), "local tool");
+        assert!(ok("GET /records HTTP/1.1\r\nHost: localhost:8098\r\nOrigin: tauri://localhost\r\n\r\n"));
+        assert!(!ok("GET /records HTTP/1.1\r\nHost: 127.0.0.1:8098\r\nOrigin: https://ads.example\r\n\r\n"));
+        assert!(!ok("GET /records HTTP/1.1\r\nHost: evil.example:8098\r\n\r\n"), "DNS rebinding");
+    }
 
     #[test]
     fn connect_request_encodes_domain_and_port() {

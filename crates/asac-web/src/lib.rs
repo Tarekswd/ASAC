@@ -14,7 +14,7 @@
 
 use asac_pir::keyword;
 use asac_pir::single_server::{
-    preprocess, preprocess_streaming_keyed, query_begin, query_finish, ClientState, Params, PendingQuery,
+    fake_indices, preprocess, preprocess_streaming_keyed, query_begin, query_finish, ClientState, Params, PendingQuery,
     Server, SingleServerDb,
 };
 use asac_pir::wire::encode_indices;
@@ -43,11 +43,13 @@ pub struct KeywordSession {
     postings: Vec<Option<(Vec<u32>, usize)>>, // per real term: (doc ids, true doc count)
     plan: Vec<usize>,                // document indices to fetch this search, real ones first
     real: usize,
+    searches: [u32; 2],              // searches since the docs / keyword hints were (re)built
 }
 
+// `None` query = a fake batch was sent because the hints for that record ran out (see `fake_indices`).
 enum Pending {
-    Kw(PendingQuery, Option<[u8; keyword::FP_LEN]>), // fingerprint None = dummy slot
-    Doc(PendingQuery, bool),                         // true = real result
+    Kw(Option<PendingQuery>, Option<[u8; keyword::FP_LEN]>), // fingerprint None = dummy slot
+    Doc(Option<PendingQuery>, bool),                         // true = real result
 }
 
 #[wasm_bindgen]
@@ -69,33 +71,57 @@ impl KeywordSession {
         Ok(Self::from_parts(docs, kw, version))
     }
 
-    /// Rebuild only the document hints (after a `docs hint budget exhausted` error) from a fresh `/records`
-    /// download and 32 NEW random bytes. Cheap: the document table is small; the keyword hints are kept.
+    /// Rebuild only the document hints (when [`refresh_due`](Self::refresh_due) names "docs") from a fresh
+    /// `/records` download and 32 NEW random bytes. Cheap: the document table is small; the keyword hints are kept.
     pub fn refresh_docs(&mut self, docs_wire: &[u8], secret: &[u8]) -> Result<(), String> {
         self.docs = stream_hints(docs_wire, fresh_key(secret)?)?;
         self.pending = None;
+        self.searches[0] = 0;
         Ok(())
     }
 
-    /// Rebuild only the keyword hints (after a `kw hint budget exhausted` error) from `/kw/records`.
+    /// Rebuild only the keyword hints (when [`refresh_due`](Self::refresh_due) names "kw") from `/kw/records`.
     pub fn refresh_kw(&mut self, kw_wire: &[u8], secret: &[u8]) -> Result<(), String> {
         self.kw = stream_hints(kw_wire, fresh_key(secret)?)?;
         self.pending = None;
+        self.searches[1] = 0;
         Ok(())
+    }
+
+    /// Which tables to rebuild before the next search: "", "docs", "kw" or "docs kw". Due after a fixed number of
+    /// searches that depends only on the table size, never on what was searched, so a refresh tells the server
+    /// nothing. Records whose hints run out earlier are fetched as fake batches (`fake_indices`) and lost for that
+    /// search, instead of ending the search early, which the server could see.
+    pub fn refresh_due(&self) -> String {
+        let due = |st: &ClientState, n: u32| n >= refresh_every(st);
+        match (due(&self.docs, self.searches[0]), due(&self.kw, self.searches[1])) {
+            (true, true) => "docs kw",
+            (true, false) => "docs",
+            (false, true) => "kw",
+            _ => "",
+        }
+        .to_string()
     }
 
     /// Restore a session saved by [`export_state`](Self::export_state).
     pub fn restore(saved: &[u8]) -> Result<KeywordSession, String> {
         let bad = || "corrupt saved session".to_string();
         let mut parts = split_frames(saved).ok_or_else(bad)?.into_iter();
-        let (Some(v), Some(d), Some(k), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        let (Some(v), Some(d), Some(k), c, None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(bad());
         };
         let version = String::from_utf8(v.to_vec()).map_err(|_| bad())?;
         let docs = ClientState::from_bytes(d).ok_or_else(bad)?;
         let kw = ClientState::from_bytes(k).ok_or_else(bad)?;
-        Ok(Self::from_parts(docs, kw, version))
+        let mut s = Self::from_parts(docs, kw, version);
+        if let Some(c) = c {
+            // Search counters (absent in sessions saved before they existed: start from 0).
+            let c: [u8; 8] = c.try_into().map_err(|_| bad())?;
+            s.searches = [u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap())];
+        }
+        Ok(s)
     }
 
     /// The SECRET hint state, to store on this device only. Save it after every `*_begin` call (before sending),
@@ -106,6 +132,7 @@ impl KeywordSession {
             self.version.as_bytes(),
             &self.docs.to_bytes(),
             &self.kw.to_bytes(),
+            &[self.searches[0].to_le_bytes(), self.searches[1].to_le_bytes()].concat(),
         ] {
             out.extend_from_slice(&(part.len() as u32).to_le_bytes());
             out.extend_from_slice(part);
@@ -129,12 +156,14 @@ impl KeywordSession {
         self.real = 0;
         self.pending = None;
         self.terms = t;
+        self.searches = self.searches.map(|n| n.saturating_add(1));
         TERMS_PER_SEARCH as u32
     }
 
     /// Index batch for keyword slot `slot` (POST it to `/kw/answer`). Slots past the query's terms fetch a random
     /// bucket chosen from `rnd` (pass `crypto.getRandomValues`) so the fetch count never depends on the query.
-    pub fn kw_begin(&mut self, slot: u32, rnd: u32) -> Result<Vec<u8>, String> {
+    /// `noise`: fresh random bytes (1024 is enough), used for a fake batch if the bucket's hints ran out.
+    pub fn kw_begin(&mut self, slot: u32, rnd: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
         let n = self.kw.sqrt_n().pow(2);
         let (bucket, fp) = match self.terms.get(slot as usize) {
             Some(t) => {
@@ -143,8 +172,8 @@ impl KeywordSession {
             }
             None => (rnd as usize % n, None),
         };
-        let p = query_begin(&mut self.kw, bucket).ok_or_else(|| exhausted("kw"))?;
-        let wire = encode_indices(p.indices());
+        let p = query_begin(&mut self.kw, bucket);
+        let wire = batch(p.as_ref(), self.kw.sqrt_n(), noise)?;
         self.pending = Some(Pending::Kw(p, fp));
         Ok(wire)
     }
@@ -154,10 +183,17 @@ impl KeywordSession {
         let Some(Pending::Kw(p, fp)) = self.pending.take() else {
             return Err("no pending keyword fetch".to_string());
         };
-        let bucket = query_finish(&mut self.kw, p, answer);
-        if let Some(fp) = fp {
-            self.postings.push(keyword::find_with_len(&bucket, &fp));
-        }
+        let Some(fp) = fp else {
+            if let Some(p) = p {
+                query_finish(&mut self.kw, p, answer);
+            }
+            return Ok(());
+        };
+        self.postings.push(match p {
+            Some(p) => keyword::find_with_len(&query_finish(&mut self.kw, p, answer), &fp),
+            // Hints ran out for this term: unknown, so treat it as a cut list (never used as an AND filter).
+            None => Some((Vec::new(), usize::MAX)),
+        });
         Ok(())
     }
 
@@ -205,15 +241,15 @@ impl KeywordSession {
         MAX_FETCHES.min(self.docs.sqrt_n()) as u32
     }
 
-    /// Index batch for planned fetch `j` (POST it to `/answer`).
-    pub fn doc_begin(&mut self, j: u32) -> Result<Vec<u8>, String> {
+    /// Index batch for planned fetch `j` (POST it to `/answer`). `noise` as for [`kw_begin`](Self::kw_begin).
+    pub fn doc_begin(&mut self, j: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
         let j = j as usize;
         let &i = self
             .plan
             .get(j)
             .ok_or_else(|| "call plan_docs first".to_string())?;
-        let p = query_begin(&mut self.docs, i).ok_or_else(|| exhausted("docs"))?;
-        let wire = encode_indices(p.indices());
+        let p = query_begin(&mut self.docs, i);
+        let wire = batch(p.as_ref(), self.docs.sqrt_n(), noise)?;
         self.pending = Some(Pending::Doc(p, j < self.real));
         Ok(wire)
     }
@@ -223,6 +259,7 @@ impl KeywordSession {
         let Some(Pending::Doc(p, real)) = self.pending.take() else {
             return Err("no pending document fetch".to_string());
         };
+        let Some(p) = p else { return Ok(String::new()) }; // fake batch: this result is lost
         let rec = query_finish(&mut self.docs, p, answer);
         if !real {
             return Ok(String::new());
@@ -250,6 +287,7 @@ impl KeywordSession {
             plan: Vec::new(),
             real: 0,
             terms: Vec::new(),
+            searches: [0; 2],
         }
     }
 }
@@ -258,9 +296,20 @@ fn fresh_key(secret: &[u8]) -> Result<[u8; 32], String> {
     secret.try_into().map_err(|_| "secret must be 32 random bytes".to_string())
 }
 
-/// Names the table so the page re-downloads only that one (`refresh_docs` / `refresh_kw`).
-fn exhausted(table: &str) -> String {
-    format!("{table} hint budget exhausted; call refresh_{table}")
+/// The wire batch for a query, or a same-shaped fake one when its hints ran out.
+fn batch(p: Option<&PendingQuery>, sqrt_n: usize, noise: &[u8]) -> Result<Vec<u8>, String> {
+    match p {
+        Some(p) => Ok(encode_indices(p.indices())),
+        None => fake_indices(sqrt_n, noise)
+            .map(|f| encode_indices(&f))
+            .ok_or_else(|| "noise must be at least 4 random bytes per chunk".to_string()),
+    }
+}
+
+/// Searches between refreshes of a table: half a chunk's spare hints, so a typical search pattern rarely needs a
+/// fake batch. Depends only on the table size (public).
+fn refresh_every(st: &ClientState) -> u32 {
+    (Params::lean(st.sqrt_n()).replacements_per_chunk / 2).max(1) as u32
 }
 
 /// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
@@ -393,14 +442,14 @@ mod tests {
         );
         let mut sent = 0;
         for slot in 0..sess.start(q) {
-            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31)?; // page passes crypto randomness
+            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31, &NOISE)?; // page passes crypto randomness
             let ans = Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap());
             sess.kw_finish(&ans)?;
             sent += 1;
         }
         let mut out = Vec::new();
         for j in 0..sess.plan_docs(3) {
-            let b = sess.doc_begin(j)?;
+            let b = sess.doc_begin(j, &NOISE)?;
             let ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
             let r = sess.doc_finish(&ans)?;
             if !r.is_empty() {
@@ -411,33 +460,41 @@ mod tests {
         Ok((out, sent))
     }
 
+    const NOISE: [u8; 1024] = [0x5a; 1024];
+
     #[test]
-    fn exhausted_table_refreshes_alone_and_keeps_the_other() {
+    fn running_out_of_hints_keeps_the_search_shape_and_refresh_is_scheduled() {
         let mut docs = table(&["Tor\thttps://t\tonion", "Pie\thttps://p\tbutter"]);
         docs.resize(64, Vec::new());
         let kw = keyword::table_from_records(&docs);
         let (dw, kww) = (encode_records(&docs), encode_records(&kw));
+
+        // Never refreshed: the hints run out, yet every search still completes with the same request count.
         let mut sess = KeywordSession::new(&dw, &kww, &[3u8; 64], String::new()).unwrap();
-        let mut refreshed = (0, 0);
-        for round in 0..300 {
-            match try_search(&mut sess, "onion", &docs, &kw) {
-                Ok((hits, _)) => assert_eq!(hits.len(), 1, "round {round}"),
-                Err(e) if e.starts_with("docs hint budget exhausted") => {
-                    let kw_before = sess.kw.to_bytes();
-                    sess.refresh_docs(&dw, &[round as u8; 32]).unwrap();
-                    assert_eq!(sess.kw.to_bytes(), kw_before, "keyword hints untouched");
-                    refreshed.0 += 1;
-                }
-                Err(e) if e.starts_with("kw hint budget exhausted") => {
-                    let docs_before = sess.docs.to_bytes();
-                    sess.refresh_kw(&kww, &[round as u8; 32]).unwrap();
-                    assert_eq!(sess.docs.to_bytes(), docs_before, "document hints untouched");
-                    refreshed.1 += 1;
-                }
-                Err(e) => panic!("{e}"),
+        let counts: Vec<usize> = (0..200).map(|_| search(&mut sess, "onion", &docs, &kw).1).collect();
+        assert!(counts.iter().all(|&c| c == counts[0]), "shape must not change when hints run out");
+        assert!(search(&mut sess, "onion", &docs, &kw).0.is_empty(), "hints are used up by now");
+        assert_eq!(sess.refresh_due(), "docs kw");
+
+        // Refreshed when due: the schedule depends on the search count only, and results stay right.
+        let mut sess = KeywordSession::new(&dw, &kww, &[4u8; 64], String::new()).unwrap();
+        let mut due_at = Vec::new();
+        for round in 0..100u32 {
+            let (hits, _) = search(&mut sess, if round % 2 == 0 { "onion" } else { "butter" }, &docs, &kw);
+            assert_eq!(hits.len(), 1, "round {round}");
+            let due = sess.refresh_due();
+            if due.contains("docs") {
+                let kw_before = sess.kw.to_bytes();
+                sess.refresh_docs(&dw, &[round as u8; 32]).unwrap();
+                assert_eq!(sess.kw.to_bytes(), kw_before, "keyword hints untouched");
+                due_at.push(round);
+            }
+            if due.contains("kw") {
+                sess.refresh_kw(&kww, &[round as u8; 32]).unwrap();
             }
         }
-        assert!(refreshed.0 > 0 && refreshed.1 > 0, "both tables ran out and were refreshed: {refreshed:?}");
+        let every = refresh_every(&sess.docs);
+        assert!(due_at.iter().enumerate().all(|(k, &r)| r + 1 == every * (k as u32 + 1)), "{due_at:?} every {every}");
         assert!(sess.refresh_docs(&dw, &[4u8; 31]).is_err(), "secret must be 32 bytes");
     }
 
@@ -474,6 +531,7 @@ mod tests {
         // Save, restore, keep searching with the same (partly consumed) hints.
         let mut back = KeywordSession::restore(&sess.export_state()).unwrap();
         assert_eq!(back.version(), ver);
+        assert_eq!(back.searches, sess.searches, "search counters survive a restore");
         let (hits, _) = search(&mut back, "butter", &docs, &kw);
         assert_eq!(hits.len(), 1);
         assert!(KeywordSession::restore(b"junk").is_err());

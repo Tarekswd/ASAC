@@ -44,7 +44,12 @@ impl Post {
     }
 
     /// True iff `sig` is a valid ed25519 signature by `pubkey` over this post's content. Any tamper fails.
+    /// `handle` and `title` must be one line: the signed bytes join fields with newlines, so a newline in them
+    /// would let anyone move the title/body boundary of a signed post and keep the signature valid.
     pub fn verify(&self) -> bool {
+        if [&self.handle, &self.title].iter().any(|f| f.contains(['\n', '\r'])) {
+            return false;
+        }
         let (Some(pk), Some(sg)) = (from_hex(&self.pubkey), from_hex(&self.sig)) else {
             return false;
         };
@@ -107,6 +112,10 @@ pub fn screen<B: HashMatchBackend>(filter: &ContentFilter<B>, post: &Post) -> Ve
     filter.check("board://post", post.body.as_bytes(), &format!("{}\n{}", post.title, post.body))
 }
 
+/// Most bytes the pending queue may hold; past it, submissions are refused until the operator approves or clears
+/// posts (anyone can submit over Tor, so without a cap the queue could fill the disk).
+pub const MAX_PENDING_BYTES: u64 = 50 << 20;
+
 /// Append-only file store: a pending queue and a published list, one JSON post per line (JSONL).
 pub struct Store {
     pending: PathBuf,
@@ -132,6 +141,9 @@ impl Store {
         }
         if post.title.is_empty() || post.body.is_empty() {
             return Err("empty title or body".into());
+        }
+        if fs::metadata(&self.pending).map_or(0, |m| m.len()) > MAX_PENDING_BYTES {
+            return Err("the moderation queue is full; try again later".into());
         }
         append_line(&self.pending, post).map_err(|e| e.to_string())?;
         Ok(post.id())
@@ -208,7 +220,7 @@ fn to_hex(b: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -263,7 +275,21 @@ mod tests {
         assert_eq!(store.published(), vec![good]);
         assert!(!store.approve(&id).unwrap(), "already-approved id moves nothing");
 
+        // A full queue refuses new posts instead of growing without limit.
+        fs::write(&store.pending, vec![b' '; MAX_PENDING_BYTES as usize + 1]).unwrap();
+        assert!(store.submit(&sign(&kp(), "bob", 3, "more", "text")).is_err());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_body_boundary_cannot_be_moved() {
+        let p = sign(&kp(), "bob", 1, "A", "B\nC");
+        assert!(p.verify());
+        let moved = Post { title: "A\nB".into(), body: "C".into(), ..p.clone() };
+        assert!(!moved.verify(), "same signed bytes, different post");
+        let handle = Post { handle: "bob\nx".into(), ..p };
+        assert!(!handle.verify());
     }
 
     #[test]

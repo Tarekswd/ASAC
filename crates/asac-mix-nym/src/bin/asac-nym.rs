@@ -18,14 +18,20 @@
 //!     for every user; the secret hint state stays in the page). The version is still re-checked over Nym.
 //!     Point the web client's endpoint at http://127.0.0.1:<listen port>.
 //!
-//! shortcut: the proxy has no auth; it binds 127.0.0.1 only. shortcut: backup services must serve the same corpus
-//! version; a failover during a re-crawl can return answers for the other version (the page then shows garbage
-//! for that one search).
+//! Callers: only the desktop app's page (`tauri://localhost`, `http(s)://tauri.localhost`) and the origins listed in
+//! `ASAC_ALLOWED_ORIGINS` (comma-separated, e.g. `http://127.0.0.1:8100` for a page served locally) may use the
+//! proxy from a browser; any other `Origin`, or a `Host` other than this port on 127.0.0.1/localhost (DNS
+//! rebinding), gets 403. Without that, any web page could read `/version` (learning the visitor runs ASAC) and
+//! time its own requests against the user's queued searches. Non-browser local tools send no `Origin`.
+//! Every PIR answer names its corpus version; one that differs from the tables the page built its hints from
+//! is never passed on: the proxy tries the next service, and if none matches it drops its copy (`/version`
+//! then answers 503 until the new tables arrive) and returns 409, so the page never decodes garbage.
 //! Logs: startup, reloads and errors only; never a path, body, or address of a request.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -34,11 +40,16 @@ use asac_mix_nym::search::{serve, CoverClient, Sent, Table, Tables};
 use asac_pir::wire;
 use nym_sdk::mixnet::{MixnetClient, MixnetClientBuilder, Recipient, StoragePaths};
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::Notify;
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4096; // an index batch; a PACKET is 1 KiB, so anything bigger is junk
 const FETCH_WAIT: Duration = Duration::from_secs(45); // per service; then fail over
 const RELOAD_EVERY: Duration = Duration::from_secs(60);
+/// Open browser connections served at once; more are dropped (a page cannot exhaust threads).
+const MAX_CONNS: usize = 64;
+/// Origins of the desktop app's page (Tauri v2: `tauri://localhost`, or `http(s)://tauri.localhost` on Windows).
+const APP_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -152,7 +163,17 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
     if copy.read().unwrap().is_some() {
         eprintln!("tables loaded from cache");
     }
-    rt.spawn(keep_tables(cover.clone(), copy.clone(), cache));
+    let wake = Arc::new(Notify::new());
+    rt.spawn(keep_tables(cover.clone(), copy.clone(), cache, wake.clone()));
+    let allowed: Arc<Vec<String>> = Arc::new(
+        APP_ORIGINS
+            .iter()
+            .map(|o| o.to_string())
+            .chain(std::env::var("ASAC_ALLOWED_ORIGINS").unwrap_or_default().split(',').map(|o| o.trim().to_string()))
+            .filter(|o| !o.is_empty())
+            .collect(),
+    );
+    let active = Arc::new(AtomicUsize::new(0));
     let stats = cover.sent.clone();
     thread::spawn(move || for tick in 1u64.. {
         thread::sleep(Duration::from_secs(5));
@@ -168,11 +189,18 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
 
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue; // dropped: too many open connections
+        }
         let (cover, handle, up, copy) = (cover.clone(), rt.handle().clone(), upstream.clone(), copy.clone());
+        let (wake, allowed, active) = (wake.clone(), allowed.clone(), active.clone());
         thread::spawn(move || {
-            if let Err(e) = handle_conn(conn, &cover, &handle, up.as_deref(), &copy) {
+            let ctx = Ctx { cover: &cover, rt: &handle, upstream: up.as_deref(), copy: &copy, wake: &wake, port, allowed: &allowed };
+            if let Err(e) = handle_conn(conn, &ctx) {
                 eprintln!("request failed: {}", e.kind()); // the kind only: no path, body, or address
             }
+            active.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
@@ -194,7 +222,7 @@ fn save_cache(dir: &Path, (v, docs, kw): &(String, Vec<u8>, Vec<u8>)) -> io::Res
     std::fs::write(dir.join("version"), v)
 }
 
-async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathBuf>) {
+async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathBuf>, wake: Arc<Notify>) {
     let mut failures = 0;
     loop {
         let t0 = std::time::Instant::now();
@@ -233,7 +261,11 @@ async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathB
                 continue;
             }
         }
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        // Re-check every 10 minutes, or at once when a fetch saw a newer corpus version.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+            _ = wake.notified() => {}
+        }
     }
 }
 
@@ -249,13 +281,33 @@ async fn connect_retry() -> Result<MixnetClient, String> {
     Err(format!("could not connect to Nym after 3 attempts: {last}"))
 }
 
-fn handle_conn(
-    mut conn: TcpStream,
-    cover: &CoverClient,
-    rt: &Handle,
-    upstream: Option<&str>,
-    copy: &NymCopy,
-) -> io::Result<()> {
+struct Ctx<'a> {
+    cover: &'a CoverClient,
+    rt: &'a Handle,
+    upstream: Option<&'a str>,
+    copy: &'a NymCopy,
+    wake: &'a Notify,
+    port: u16,
+    allowed: &'a [String],
+}
+
+/// Who may call: `Ok(Some(origin))` for an allowed browser page (echo it in CORS), `Ok(None)` for a local tool
+/// (no `Origin`), `Err` for any other web page or a foreign `Host` (DNS rebinding).
+fn caller(req: &Head, port: u16, allowed: &[String]) -> Result<Option<String>, ()> {
+    if let Some(h) = &req.host {
+        if *h != format!("127.0.0.1:{port}") && *h != format!("localhost:{port}") {
+            return Err(());
+        }
+    }
+    match &req.origin {
+        None => Ok(None),
+        Some(o) if allowed.iter().any(|a| a == o) => Ok(Some(o.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
+    let Ctx { cover, rt, upstream, copy, wake, port, allowed } = *ctx;
     conn.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -270,6 +322,10 @@ fn handle_conn(
         buf.extend_from_slice(&chunk[..n]);
     };
     let Some(req) = parse_head(&buf[..end]) else { return Err(io::ErrorKind::InvalidData.into()) };
+    let Ok(cors) = caller(&req, port, allowed) else {
+        return respond(&mut conn, None, "403 Forbidden", b"");
+    };
+    let cors = cors.as_deref();
 
     let table = match req.path.as_str() {
         "/answer" => Some(Table::Docs),
@@ -279,7 +335,7 @@ fn handle_conn(
     match (req.method.as_str(), table) {
         ("POST", Some(table)) => {
             if req.content_length > MAX_BODY {
-                return respond(&mut conn, "413 Payload Too Large", b"");
+                return respond(&mut conn, cors, "413 Payload Too Large", b"");
             }
             let mut body = buf[end..].to_vec();
             while body.len() < req.content_length {
@@ -290,19 +346,29 @@ fn handle_conn(
                 body.extend_from_slice(&chunk[..n]);
             }
             body.truncate(req.content_length);
-            // Try each service once; the same batch to a second service reveals nothing new.
+            // Try each service once; the same batch to a second service reveals nothing new. An answer computed on
+            // a different corpus than the page's hints (the service re-crawled) would decode to garbage: skip it.
+            let ours = copy.read().unwrap().as_ref().map(|c| c.0.clone());
+            let mut other_version = false;
             for _ in 0..cover.service_count() {
-                if let Some(answer) = rt.block_on(cover.fetch(table, &body, FETCH_WAIT)) {
-                    if !answer.is_empty() {
-                        return respond(&mut conn, "200 OK", &answer);
+                if let Some((v, answer)) = rt.block_on(cover.fetch(table, &body, FETCH_WAIT)) {
+                    if ours.as_ref().is_none_or(|o| o.as_bytes() == v) {
+                        return respond(&mut conn, cors, "200 OK", &answer);
                     }
+                    other_version = true;
                 }
                 let i = cover.fail_over();
-                eprintln!("no reply from the service; switched to service #{i}");
+                eprintln!("no usable reply from the service; switched to service #{i}");
             }
-            respond(&mut conn, "504 Gateway Timeout", b"no reply over the mixnet")
+            if other_version {
+                *copy.write().unwrap() = None; // /version now answers 503 (or relays) until the new tables arrive
+                wake.notify_one();
+                eprintln!("services moved to a new corpus version; downloading the new tables");
+                return respond(&mut conn, cors, "409 Conflict", b"corpus changed; tables are updating over Nym");
+            }
+            respond(&mut conn, cors, "504 Gateway Timeout", b"no reply over the mixnet")
         }
-        ("OPTIONS", _) => respond(&mut conn, "204 No Content", b""),
+        ("OPTIONS", _) => respond(&mut conn, cors, "204 No Content", b""),
         ("GET", _) if matches!(req.path.as_str(), "/version" | "/records" | "/kw/records") => {
             let served = copy.read().unwrap().as_ref().map(|(v, docs, kw)| match req.path.as_str() {
                 "/version" => v.as_bytes().to_vec(),
@@ -310,23 +376,26 @@ fn handle_conn(
                 _ => kw.clone(),
             });
             match (served, upstream) {
-                (Some(body), _) => respond(&mut conn, "200 OK", &body),
+                (Some(body), _) => respond(&mut conn, cors, "200 OK", &body),
                 (None, Some(up)) => relay(conn, &buf, up),
-                (None, None) => respond(&mut conn, "503 Service Unavailable", b"tables still downloading over Nym"),
+                (None, None) => respond(&mut conn, cors, "503 Service Unavailable", b"tables still downloading over Nym"),
             }
         }
         _ => match upstream {
             Some(up) => relay(conn, &buf, up),
-            None => respond(&mut conn, "404 Not Found", b""),
+            None => respond(&mut conn, cors, "404 Not Found", b""),
         },
     }
 }
 
-fn respond(conn: &mut TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
+/// `cors`: the caller's allowed origin, echoed so only that page can read the reply (never `*`).
+fn respond(conn: &mut TcpStream, cors: Option<&str>, status: &str, body: &[u8]) -> io::Result<()> {
+    let cors = cors.map_or(String::new(), |o| {
+        format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    });
     write!(
         conn,
-        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{cors}\
          Connection: close\r\n\r\n",
         body.len()
     )?;
@@ -353,6 +422,8 @@ struct Head {
     method: String,
     path: String,
     content_length: usize,
+    origin: Option<String>,
+    host: Option<String>,
 }
 
 /// Request line + Content-Length of an HTTP head (query string dropped from the path).
@@ -362,15 +433,20 @@ fn parse_head(head: &[u8]) -> Option<Head> {
     let mut parts = lines.next()?.split(' ');
     let (method, target) = (parts.next()?.to_string(), parts.next()?);
     let path = target.split('?').next()?.to_string();
-    let mut content_length = 0;
+    let (mut content_length, mut origin, mut host) = (0, None, None);
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().ok()?;
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_ascii_lowercase());
             }
         }
     }
-    Some(Head { method, path, content_length })
+    Some(Head { method, path, content_length, origin, host })
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -402,5 +478,20 @@ mod tests {
         assert_eq!((g.method.as_str(), g.path.as_str(), g.content_length), ("GET", "/records", 0));
         assert!(parse_head(b"POST /answer HTTP/1.1\r\nContent-Length: nope\r\n\r\n").is_none());
         assert!(parse_head(b"\xff\xfe").is_none());
+    }
+
+    #[test]
+    fn only_the_app_and_listed_pages_may_call_the_proxy() {
+        let allowed: Vec<String> = APP_ORIGINS.iter().map(|o| o.to_string()).chain(["http://127.0.0.1:8100".into()]).collect();
+        let who = |head: &str| caller(&parse_head(head.as_bytes()).unwrap(), 8099, &allowed);
+        assert_eq!(who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\n\r\n"), Ok(None), "local tool");
+        assert_eq!(
+            who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nOrigin: http://tauri.localhost\r\n\r\n"),
+            Ok(Some("http://tauri.localhost".into()))
+        );
+        assert!(who("GET /version HTTP/1.1\r\nHost: localhost:8099\r\nOrigin: http://127.0.0.1:8100\r\n\r\n").is_ok());
+        assert!(who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nOrigin: https://ads.example\r\n\r\n").is_err(), "other site");
+        assert!(who("GET /version HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nOrigin: null\r\n\r\n").is_err(), "sandboxed frame");
+        assert!(who("GET /version HTTP/1.1\r\nHost: evil.example:8099\r\n\r\n").is_err(), "DNS rebinding");
     }
 }

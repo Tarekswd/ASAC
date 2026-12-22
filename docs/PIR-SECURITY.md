@@ -101,7 +101,14 @@ default.
   seed, which a server could enumerate to recompute the client's offsets. The client now takes 64 bytes from
   `crypto.getRandomValues` and passes full 32-byte keys (`preprocess_streaming_keyed`).
 
-Only once O1-O8 are resolved and an external cryptographer has reviewed this argument does any public
+- **O9 — Hint exhaustion was visible. Fixed in code (2026-12-22).** When a record's hints ran out, the web client
+  stopped the search, re-downloaded the table and repeated the whole search, so the server saw a cut-short search
+  whose timing depended on which records were queried (repeating a term drained its chunk early, linking repeat
+  searches). Now a lookup with no hints left sends `fake_indices` (one random index per chunk, the shape of a
+  real batch) and that result is lost, and tables are rebuilt after a fixed number of searches set by the table
+  size (`refresh_due`). Test: `running_out_of_hints_keeps_the_search_shape_and_refresh_is_scheduled`.
+
+Only once O1-O9 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 
 ## 6. Formal arguments (DRAFT, for review)

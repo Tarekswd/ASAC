@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_BODY: usize = 1 << 18; // 256 KiB cap on a submitted post (untrusted)
+const MAX_BODY: usize = 32 << 10; // 32 KiB cap on a submitted post (untrusted)
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,6 +75,10 @@ fn serve(port: u16, dir: String) {
 }
 
 fn handle(mut stream: TcpStream, store: &Store, filter: &ContentFilter<TextOnly>) {
+    // One request at a time: a sender that stalls must not hold the board for everyone.
+    if stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).is_err() {
+        return;
+    }
     let Some((method, path, body)) = read_request(&mut stream) else { return };
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => respond(&mut stream, "204 No Content", "text/plain", b""),

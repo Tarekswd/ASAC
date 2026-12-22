@@ -85,8 +85,9 @@ descriptor has published and it is reachable before bridging.
 wasm-pack build --target web --out-dir www/pkg
 python -m http.server 8000 --bind 127.0.0.1 --directory www    # any static server works
 
-# 2. relay localhost:8098 -> Tor -> onion:80  (9150 = Tor Browser, 9050 = tor daemon)
-cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9150
+# 2. relay localhost:8098 -> Tor -> onion:80  (9150 = Tor Browser, 9050 = tor daemon). The bridge (and the
+#    asac-nym proxy) refuse browser pages they don't know: list the page's origin (2026-12-22).
+ASAC_ALLOWED_ORIGINS=http://127.0.0.1:8000 cargo run --release -p asac-tor-bridge -- 8098 <base32>.onion 80 127.0.0.1:9150
 ```
 
 Open `http://127.0.0.1:8000`, set the **Private search** endpoint to `http://127.0.0.1:8098`, click

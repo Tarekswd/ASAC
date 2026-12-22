@@ -54,9 +54,10 @@
   .progress div{height:100%;width:0;background:linear-gradient(90deg,var(--green),var(--blue));transition:width .2s}
   .meta{color:var(--muted);font-size:.85rem;min-height:1.3em}
   .res{padding:.9rem 0;border-bottom:1px solid var(--line)}
-  .res .u{color:var(--green);font-size:.8rem;word-break:break-all}
-  .res a{display:inline-block;font-size:1.15rem;text-decoration:none;margin:.1rem 0}
-  .res a:hover{text-decoration:underline}
+  .res .u{color:var(--green);font-size:.8rem;word-break:break-all;display:flex;gap:.5rem;align-items:center}
+  .res .t{font-size:1.15rem;color:var(--blue);margin:.1rem 0}
+  .copy{background:none;border:1px solid var(--line);border-radius:6px;color:var(--muted);font-size:.72rem;padding:.05rem .45rem;cursor:pointer}
+  .copy:hover{color:var(--text);border-color:var(--muted)}
   .res .s{color:#b6bdd0;font-size:.92rem}
   .empty{color:var(--muted);text-align:center;padding:2rem 0}
 
@@ -96,6 +97,7 @@
       <button id="go" type="submit" disabled>Search</button>
     </form>
     <div class="hint">Press <kbd>/</kbd> to search &middot; each search sends the same number of private lookups</div>
+    <div class="hint">Open results in Tor Browser: copy the address. In any other browser the site sees your IP address.</div>
   </section>
 
   <div class="progress" id="progress" aria-hidden="true"><div></div></div>
@@ -151,8 +153,7 @@ metadata</textarea>
   const $ = id => document.getElementById(id);
   const sep = () => $("sep").value.replace(/\/+$/, "");
   const esc = s => { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; };
-  // Result URLs come from crawled pages: only http(s) may become a clickable link (no javascript: etc.).
-  const safeHref = u => /^https?:\/\//i.test(u || "") ? esc(u) : "#";
+  const noise = () => crypto.getRandomValues(new Uint8Array(1024));  // for same-shaped fake batches
   const status = (s, text) => { $("status").dataset.s = s; $("statusText").textContent = text; };
   const progress = f => { $("progress").classList.toggle("on", f !== null); $("progress").firstElementChild.style.width = ((f ?? 0) * 100) + "%"; };
   await init();
@@ -176,12 +177,20 @@ metadata</textarea>
   // Saved after every *_begin, before the batch is sent: a closed tab must never replay a consumed hint.
   const saveHints = () => idb("readwrite", st => st.put(sess.export_state(), sep()));
   const bytes = async path => new Uint8Array(await (await fetch(sep() + path)).arrayBuffer());
+  // 409 (an answer from a newer corpus) and 503 (new tables still downloading) both mean: the index changed.
+  const UPDATING = "The search index was just updated; the new tables are downloading. Try again in a few minutes.";
   const post = async (path, body) => {
     const r = await fetch(sep() + path, { method: "POST", body });
+    if (r.status === 409) throw new Error(UPDATING);
     if (!r.ok) throw new Error(path + " -> " + r.status);
     return new Uint8Array(await r.arrayBuffer());
   };
-  const version = async () => (await fetch(sep() + "/version")).text();
+  const version = async () => {
+    const r = await fetch(sep() + "/version");
+    if (r.status === 503) throw new Error(UPDATING);
+    if (!r.ok) throw new Error("/version -> " + r.status);
+    return r.text();
+  };
 
   async function connect(fresh) {
     const ver = await version();
@@ -207,17 +216,25 @@ metadata</textarea>
     const nk = sess.start(q);
     for (let i = 0; i < nk; i++) {
       progress(i / (nk + 1));
-      const b = sess.kw_begin(i, seed()); await saveHints();
+      const b = sess.kw_begin(i, seed(), noise()); await saveHints();
       sess.kw_finish(await post("/kw/answer", b));
     }
     for (let j = 0, n = sess.plan_docs(seed()); j < n; j++) {
       progress((nk + (j + 1) / (n + 1)) / (nk + 1));
-      const b = sess.doc_begin(j); await saveHints();
+      const b = sess.doc_begin(j, noise()); await saveHints();
       const r = sess.doc_finish(await post("/answer", b));
       if (r) out.push(r);
     }
     await saveHints();
     return out;
+  }
+
+  // Rebuild tables on the session's fixed schedule (a count of searches, never what was searched).
+  async function refreshDue() {
+    const due = sess.refresh_due();
+    if (due.includes("docs")) sess.refresh_docs(await bytes("/records"), crypto.getRandomValues(new Uint8Array(32)));
+    if (due.includes("kw")) sess.refresh_kw(await bytes("/kw/records"), crypto.getRandomValues(new Uint8Array(32)));
+    if (due) await saveHints();
   }
 
   // Wipe the whole cache (every endpoint's hints) and the in-memory session.
@@ -239,8 +256,9 @@ metadata</textarea>
       status("ok", "private search ready");
       $("q").focus();
     } catch (e) {
-      $("loadOut").textContent = "error: " + (e.message || e);
-      status("err", "offline - check Settings");
+      const msg = String(e.message || e);
+      $("loadOut").textContent = msg === UPDATING ? msg : "error: " + msg;
+      if (msg === UPDATING) status("busy", "index updating - try again soon"); else status("err", "offline - check Settings");
     }
   }
   $("load").onclick = doConnect;
@@ -256,21 +274,13 @@ metadata</textarea>
     const t0 = performance.now();
     let lines;
     try {
-      // A used-up table is re-downloaded alone (the small document table, rarely the large keyword one), then the
-      // search is retried; up to 2 refreshes, since both tables can run out in one search.
-      for (let attempt = 0; ; attempt++) {
-        try { lines = await privateSearch(q); break; }
-        catch (e) {
-          const msg = String(e.message || e);
-          const table = msg.startsWith("docs hint") ? "docs" : msg.startsWith("kw hint") ? "kw" : null;
-          if (!table || attempt >= 2) { $("meta").textContent = "error: " + msg; status("err", "search failed"); return; }
-          const w = await bytes(table === "docs" ? "/records" : "/kw/records");
-          const fresh = crypto.getRandomValues(new Uint8Array(32));
-          if (table === "docs") sess.refresh_docs(w, fresh); else sess.refresh_kw(w, fresh);
-          await saveHints();
-          $("loadOut").textContent = `${table} hints used up; re-downloaded ${(w.length / 1024).toFixed(1)} KB`;
-        }
-      }
+      lines = await privateSearch(q);
+      await refreshDue();
+    } catch (e) {
+      const msg = String(e.message || e);
+      $("meta").textContent = msg === UPDATING ? msg : "error: " + msg;
+      status(msg === UPDATING ? "busy" : "err", msg === UPDATING ? "index updating" : "search failed");
+      return;
     } finally { progress(null); $("go").disabled = false; }
     status("ok", "private search ready");
     const took = ((performance.now() - t0) / 1000).toFixed(2);
@@ -282,13 +292,21 @@ metadata</textarea>
     $("meta").textContent = `${lines.length} result${lines.length === 1 ? "" : "s"} in ${took} s, fetched privately`;
     $("results").innerHTML = lines.map(r => {
       const [t, u, s] = r.split("\t");
-      // href keeps the real .onion (wire address unchanged); the displayed host shows the .potato petname.
-      return `<div class="res"><div class="u">${esc(potato(u))}</div>`
-           + `<a href="${safeHref(u)}" target="_blank" rel="noopener noreferrer">${esc(t || u)}</a>`
-           + `<div class="s">${esc(potato(s))}</div></div>`;
+      // No clickable link: outside Tor Browser a click would show the site the user's IP. "Copy" copies the real
+      // .onion address; the displayed host shows the .potato petname.
+      return `<div class="res"><div class="u"><span>${esc(potato(u))}</span>`
+           + `<button type="button" class="copy" data-url="${esc(u)}">Copy</button></div>`
+           + `<div class="t">${esc(t || u)}</div><div class="s">${esc(potato(s))}</div></div>`;
     }).join("");
   };
   $("searchForm").addEventListener("submit", e => { e.preventDefault(); runSearch(); });
+  $("results").addEventListener("click", async e => {
+    const b = e.target.closest(".copy");
+    if (!b) return;
+    try { await navigator.clipboard.writeText(b.dataset.url); b.textContent = "Copied"; }
+    catch (_) { b.textContent = "Select and copy"; }
+    setTimeout(() => { b.textContent = "Copy"; }, 1500);
+  });
   document.addEventListener("keydown", e => {
     if (e.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
       e.preventDefault(); $("q").focus();
