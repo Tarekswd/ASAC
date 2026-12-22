@@ -8,5 +8,5 @@
     "windows": [{ "title": "ASAC private search", "width": 900, "height": 760 }],
     "security": { "csp": null }
   },
-  "bundle": { "active": true, "targets": ["deb", "appimage", "nsis"], "icon": ["icons/icon.png"] }
+  "bundle": { "active": true, "targets": ["deb", "appimage", "nsis"], "icon": ["icons/icon.png", "icons/icon.ico"] }
 }

@@ -213,3 +213,10 @@ crates/asac-mix-nym/Cargo.toml --example nym_check -- 127.0.0.1:8099 tor 3`.
 | Junk table bytes | `wire::decode_records` tried to allocate 43 GB -> fixed: capacity capped by buffer size |
 | Desktop app (WSLg) | window opens with the page; app starts its proxy, which loads the cache |
 
+| Desktop app (native Windows, 2026-12-22) | MSVC build; window "ASAC private search" opens with no console; app starts `asac-nym.exe proxy` as a child; `/version` = WSL server's `08ed54549632da3b`; `nym_check 127.0.0.1:8099 tor 2`: 16 ids in 3.5 s, 2 docs byte-equal, 7.4 s total |
+
+Windows build notes: Nym crates fail on rustc 1.100.1 (`thiserror` / `::core::write` errors in
+`nym-directory-contract-common`), so build `asac-mix-nym` with `cargo +1.99.1-x86_64-pc-windows-msvc`. The
+desktop app builds on current stable. Put `asac-nym.exe` next to `asac-desktop.exe` (or set `ASAC_NYM_BIN`)
+and list the services in `ASAC_NYM_SERVICES` or `asac-services.txt` beside the exe. The app's table cache is
+`%LOCALAPPDATA%\org.asac.desktop\tables`.

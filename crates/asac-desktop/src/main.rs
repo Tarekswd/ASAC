@@ -10,6 +10,9 @@
 //! shortcut: the proxy is a separate binary (a sidecar), not linked in, because nym-sdk needs its own lockfile
 //! (see crates/asac-mix-nym/Cargo.toml); link it in once nym-sdk builds from crates.io with the workspace.
 
+// No console window next to the app on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
@@ -44,12 +47,16 @@ fn parse_services(raw: &str) -> Option<String> {
 }
 
 fn start_proxy(cache: &std::path::Path) -> Result<Child, String> {
-    let bin = std::env::var_os("ASAC_NYM_BIN").map(PathBuf::from).unwrap_or_else(|| exe_dir().join("asac-nym"));
+    let bin = std::env::var_os("ASAC_NYM_BIN").map(PathBuf::from).unwrap_or_else(|| exe_dir().join(format!("asac-nym{}", std::env::consts::EXE_SUFFIX)));
     // "-": no Tor upstream; the tables are downloaded over Nym too, and kept in `cache` between runs.
-    Command::new(&bin)
-        .args(["proxy", PORT, &services()?, "-", RATE])
-        .arg(cache)
-        .spawn()
+    let mut cmd = Command::new(&bin);
+    cmd.args(["proxy", PORT, &services()?, "-", RATE]).arg(cache);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: the proxy runs without its own console
+    }
+    cmd.spawn()
         .map_err(|e| format!("could not start {}: {e}", bin.display()))
 }
 
