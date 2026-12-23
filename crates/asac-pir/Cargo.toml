@@ -14,7 +14,7 @@ description = "Private information retrieval for trustless query privacy (PLAN.m
 # while nym-sdk needs blake3 <1.8.4. The workspace lockfile still pins the exact version.
 blake3 = "1.8"
 # ed25519 signatures for the corpus-version log (versionlog.rs); same major version as asac-board.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 [lints]
 workspace = true
