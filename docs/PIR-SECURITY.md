@@ -109,6 +109,23 @@ default.
   searches). Now a lookup with no hints left sends `fake_indices` (one random index per chunk, the shape of a
   real batch) and that result is lost, and tables are rebuilt after a fixed number of searches set by the table
   size (`refresh_due`). Test: `running_out_of_hints_keeps_the_search_shape_and_refresh_is_scheduled`.
+  **Measured (2026-12-23, `cargo run -p asac-pir --example exhaustion_leak --release`):** real PIANO code, ASAC's
+  table sizes (keyword 5929, documents 256), 3 + 10 lookups per search. The server sees only lookups per search and
+  table downloads, and must tell a user who repeats one search (R) from one who searches random terms (U), with a
+  threshold on downloads trained on half the runs:
+
+  | Searches per user | Old policy: R / U downloads | Old: server accuracy | New: R / U downloads | New: accuracy | New: real results lost |
+  |---|---|---|---|---|---|
+  | 10 | 0.43 / 0.02 | 69.3% | 1.00 / 1.00 | 50.0% | 0.00% |
+  | 20 | 1.56 / 0.94 | 77.3% | 3.00 / 3.00 | 50.0% | 0.02% |
+  | 30 | 3.64 / 1.23 | 100.0% | 5.00 / 5.00 | 50.0% | 0.02% |
+  | 60 | 7.83 / 3.25 | 100.0% | 11.00 / 11.00 | 50.0% | 0.03% |
+
+  (150 runs per type at 10-30 searches, 200 at 60.) The fix removes this signal entirely (the trace no longer depends on
+  what was searched) at the cost of a few lost results and MORE downloads: 4 keyword-table rebuilds (~3.4 MB each) per
+  60 searches at the current schedule. Limits of this model: the attacker here uses only download counts (the real old
+  client also revealed WHERE in a search it stopped, so it leaked at least this much); dummy lookups are uniform; one
+  repeated term. Next: the trade-off curve (rebuild period vs lost results) to pick the cheapest safe schedule.
 
 Only once O1-O9 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
