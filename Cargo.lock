@@ -306,6 +306,7 @@ name = "asac-pir-httpd"
 version = "0.0.0"
 dependencies = [
  "asac-pir",
+ "ed25519-dalek",
 ]
 
 [[package]]

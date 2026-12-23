@@ -139,6 +139,20 @@ Ordered by how much it blocks an honest "private" claim:
    saved hints; it is now rejected (that result is lost). (f) A Nym table download larger than 64 MiB is refused.
    (g) Decoys from the browser and `asac-emit` used guessable seeds (PIR-SECURITY O6). (h) Connect / Forget during a
    search broke that search; they now wait.
+13. **Nine additions 2026-12-23 (verifiable private search).** (1) Every PIR answer is checked against an 8-byte
+   digest per record kept from the table download; a wrong record is dropped before it touches the hints, and the
+   page warns. (2) A signed, hash-chained log of corpus versions (`/log`, `/log/key`): the page checks the served
+   version is its newest entry under the key seen first and that history was not rewritten (split-view / fork
+   detection; users compare heads). (3) After a re-crawl that kept the table shape, `/records.delta` and
+   `/kw/records.delta` let clients XOR the change into their hints instead of re-downloading. (4) The Nym proxy's
+   cache must hash to its version; `asac-nym mirror` fills it from any plain-HTTP copy (skips the 20-30 min first
+   download). (5) Results are ranked on the device (BM25 from the fetched records and the terms' document counts).
+   (6) Board posts need a 20-bit proof of work. (7) Two-operator mode (`/2pir/*`): two independent operators, no
+   hints, information-theoretic privacy unless they collude. (8) Post-quantum status documented (PIR-SECURITY 5b).
+   (9) `/stats`: one finished day's lookup count with Laplace noise, from in-memory counters only.
+   Not done: the Nym proxy does not use deltas yet (it still re-downloads over Nym after a re-crawl); no gossip
+   network for log heads; anonymous rate-limit tokens were replaced by proof of work (no audited token library);
+   ranking is BM25, not a small language model; two-operator answers cannot be digest-checked.
 
 ## 7. Deletable local build artifacts
 

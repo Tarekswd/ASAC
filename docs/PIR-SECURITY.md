@@ -113,6 +113,30 @@ default.
 Only once O1-O9 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 
+## 5b. Post-quantum status and the 2026-12-23 additions (for review)
+
+| Part | Relies on | Quantum status |
+|---|---|---|
+| PIANO query privacy (offsets, hints) | BLAKE3 keyed hash as a PRF (one-way functions only) | Not broken by known quantum attacks, beyond a generic Grover speed-up against the 256-bit key (unverified: no formal post-quantum proof here). Preprocessing PIR from one-way functions alone is the setting of TreePIR / PIANO / PPPS (arXiv 2510.04882) |
+| Two-operator mode (`/2pir`) | XOR of random selection vectors, non-collusion | Information-theoretic: no computational assumption, so quantum-safe as long as the operators do not collude |
+| Answer digests (8 bytes per record, BLAKE3) | Second-preimage resistance of a 64-bit truncation | Classical: forging a record that matches a digest needs about 2^64 work; quantum (Grover) about 2^32 per targeted record. Lengthen the digest if that matters |
+| Corpus-version log | ed25519 signatures | **Not** quantum-safe (a quantum computer could forge entries); move to a post-quantum signature (e.g. ML-DSA) when a reviewed Rust crate is available |
+| Board identities | ed25519 | **Not** quantum-safe (same) |
+| Tor (Arti) and Nym transport | Classical Diffie-Hellman (ntor, Sphinx) | **Not** quantum-safe today; Nym researchers published Outfox, a packet format designed for post-quantum security (arXiv 2412.19937). ASAC inherits whatever the transports ship |
+
+New mechanisms to review with the rest of this document:
+- **Answer verification** (`wire::record_digest`, `query_finish_checked`): a wrong record is rejected before it refreshes any
+  hint. Claim: a server cannot make a client accept a wrong record without a digest collision, and a rejected answer is
+  handled exactly like a lost one (no query-dependent behaviour visible to the server). For review: whether the *rate* of
+  rejections a server can induce is itself a selective-failure channel (the page only warns the user; it changes no request).
+- **Table deltas** (`ClientState::apply_xor`): every hint containing a changed record absorbs `old XOR new`. Claim: the
+  updated hints are distributed exactly as hints built from the new table with the same key, because hint sets are
+  chosen by the key alone and parities are linear. The delta is public and identical for all clients.
+- **Version log** (`versionlog`): detection of split views only for users who compare heads (no gossip network).
+- **Usage counts** (`/stats`): one finished day's keyword-lookup total, Laplace noise of scale 30, published once.
+  Event-level differential privacy (a single search is 3 lookups, epsilon = 0.1 per day); it does not bound what a heavy
+  user's total reveals.
+
 ## 6. Formal arguments (DRAFT, for review)
 
 This section discharges the *written* parts of O1 and O3. It is a draft for a cryptographer to check; it

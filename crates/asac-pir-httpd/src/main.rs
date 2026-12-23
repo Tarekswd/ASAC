@@ -86,25 +86,39 @@ fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = stream.write_all(body);
 }
 
-/// One PIR-served table: its records and the database built from them.
+/// One PIR-served table: its records and the databases built from them (PIANO and two-server).
 struct Table {
     records: Vec<Vec<u8>>,
     db: SingleServerDb,
+    two: asac_pir::two_server::TwoServerDb,
 }
 
 impl Table {
     fn new(records: Vec<Vec<u8>>) -> Self {
         let db = SingleServerDb::from_records(&records); // panics loudly if not a perfect square
-        Self { records, db }
+        let two = asac_pir::two_server::TwoServerDb::from_records(&records);
+        Self { records, db, two }
     }
+}
+
+/// The demo's signed version log: one entry, signed with a fixed dev key ([42; 32]), so the page's log check
+/// can be exercised locally. A real server keeps its own key (asac-server).
+fn demo_log(version: &str) -> (String, String) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+    let log = asac_pir::versionlog::next_line("", version, 0, &key).unwrap_or_default();
+    (log, asac_pir::versionlog::key_hex(&key))
 }
 
 fn serve(stream: &mut TcpStream, docs: &Table, kw: &Table, version: &str) {
     let Some((method, path, body)) = read_request(stream) else {
         return;
     };
-    if path == "/version" {
-        return respond(stream, "200 OK", version.as_bytes());
+    match path.as_str() {
+        "/version" => return respond(stream, "200 OK", version.as_bytes()),
+        "/log" => return respond(stream, "200 OK", demo_log(version).0.as_bytes()),
+        "/log/key" => return respond(stream, "200 OK", demo_log(version).1.as_bytes()),
+        "/2pir/sizes" => return respond(stream, "200 OK", format!("{} {}", docs.records.len(), kw.records.len()).as_bytes()),
+        _ => {}
     }
     let (t, path) = match path.strip_prefix("/kw") {
         Some(rest) => (kw, rest),
@@ -116,6 +130,10 @@ fn serve(stream: &mut TcpStream, docs: &Table, kw: &Table, version: &str) {
         ("GET", "/records") => respond(stream, "200 OK", &wire::encode_records(records)),
         ("POST", "/answer") => match wire::decode_indices(&body, records.len()) {
             Ok(indices) => respond(stream, "200 OK", &Server::new(db).answer(&indices)),
+            Err(why) => respond(stream, "400 Bad Request", why.as_bytes()),
+        },
+        ("POST", "/2pir/answer") => match wire::decode_select(&body, t.two.len()) {
+            Ok(sel) => respond(stream, "200 OK", &asac_pir::two_server::TwoServerServer::new(&t.two).answer(&sel)),
             Err(why) => respond(stream, "400 Bad Request", why.as_bytes()),
         },
         _ => respond(stream, "404 Not Found", b"not found"),

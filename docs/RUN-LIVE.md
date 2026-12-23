@@ -260,3 +260,19 @@ Result: the service is **not** wedged by a dead client: it kept answering and A'
 ~4 minutes. Right after the kill, replies to A were slow for 2-3 minutes (one failed search, one at 78 s). One run, so
 whether the kill caused that slowdown or ordinary mixnet variance did is not settled. The total stop seen earlier
 the same night (several killed clients plus a table reload) was not reproduced.
+
+### Verifiable-search additions, local browser test (2026-12-23)
+
+Two `asac-pir-httpd` demo servers (ports 8099 and 8097, standing in for two operators) and the page in Edge (Playwright).
+
+| Check | Result |
+|---|---|
+| Version log on first connect | "version log: ok, head 0:ffc82d99..." |
+| Revisit (hints restored) | log re-checked, same head |
+| Simulated rewritten history (remembered head not in the log) | "WARNING - the server's version history changed since your last visit (a fork)"; status pill stays on the warning |
+| Single-server search `tor` | 2 results, ranked on the device |
+| Two-operator mode | "nothing downloaded"; `tor` 2 results, `onion` 1 result |
+| A second endpoint that is not an operator | refused (`/version -> 404`) |
+| Unit tests | tampered answers dropped and counted; delta moves a session to the new corpus; version-log forks detected; two-operator shape constant |
+
+Not run live: deltas and the version log over Tor/Nym against a real re-crawling `asac-server`.
