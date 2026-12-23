@@ -22,6 +22,26 @@ pub fn record_digest(record: &[u8], width: usize) -> [u8; 8] {
     h.finalize().as_bytes()[..8].try_into().unwrap()
 }
 
+/// Encode a two-server selection vector (`two_server::make_queries`) as `[n:u32][bits, LSB first, ceil(n/8) bytes]`.
+pub fn encode_select(bits: &[bool]) -> Vec<u8> {
+    let mut out = (bits.len() as u32).to_le_bytes().to_vec();
+    out.extend(bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (k, &on)| b | (u8::from(on) << k))));
+    out
+}
+
+/// Decode and VALIDATE a selection vector for a table of `n` rows (untrusted: exact length, unused bits zero).
+pub fn decode_select(buf: &[u8], n: usize) -> Result<Vec<bool>, &'static str> {
+    let k = u32::from_le_bytes(buf.get(..4).ok_or("short")?.try_into().unwrap()) as usize;
+    if k != n || buf.len() != 4 + n.div_ceil(8) {
+        return Err("length");
+    }
+    let bits: Vec<bool> = (0..n.div_ceil(8) * 8).map(|i| buf[4 + i / 8] >> (i % 8) & 1 == 1).collect();
+    if bits[n..].iter().any(|&b| b) {
+        return Err("padding");
+    }
+    Ok(bits[..n].to_vec())
+}
+
 /// Encode a record set as `[n][ (len)(bytes) * n ]`.
 pub fn encode_records(records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();

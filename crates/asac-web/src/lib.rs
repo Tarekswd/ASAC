@@ -228,36 +228,11 @@ impl KeywordSession {
     /// `MAX_DOCS_PER_TERM` is too common to filter by (its list misses documents), so only complete lists filter;
     /// candidates come from the first complete list, or the first list if every term is that common.
     pub fn plan_docs(&mut self, rnd: u32) -> u32 {
-        let n = self.docs.sqrt_n().pow(2);
         let k = self.fetches() as usize;
-        // None if any term is absent from the index: then no document has every term.
-        let found: Option<Vec<&(Vec<u32>, usize)>> = self.postings.iter().map(Option::as_ref).collect();
-        let mut real: Vec<usize> = match found {
-            Some(lists) if !lists.is_empty() && !self.terms.is_empty() => {
-                let complete: Vec<&Vec<u32>> =
-                    lists.iter().filter(|(ids, total)| *total <= ids.len()).map(|(ids, _)| ids).collect();
-                let base = complete.first().copied().unwrap_or(&lists[0].0);
-                base.iter()
-                    .filter(|d| complete.iter().all(|c| c.contains(d)))
-                    .map(|&d| d as usize)
-                    .filter(|&d| d < n)
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        real.dedup();
-        real.truncate(k);
-        self.real = real.len();
-        // Step sqrt(n)+1 (coprime to n = sqrt(n)^2, so it visits every index): consecutive dummies land in
-        // different chunks and spread the per-chunk hint budget instead of draining one chunk.
-        let step = self.docs.sqrt_n() + 1;
-        let mut i = rnd as usize % n;
-        while real.len() < k {
-            if !real.contains(&i) {
-                real.push(i);
-            }
-            i = (i + step) % n;
-        }
+        // Step sqrt(n)+1 (coprime to n = sqrt(n)^2): consecutive dummies land in different PIANO chunks.
+        let (real, n_real) =
+            plan(&self.terms, &self.postings, self.docs.sqrt_n().pow(2), k, self.docs.sqrt_n() + 1, rnd);
+        self.real = n_real;
         self.plan = real;
         k as u32
     }
@@ -280,7 +255,10 @@ impl KeywordSession {
         Ok(wire)
     }
 
-    /// Finish a document fetch: returns `"title\turl\tsnippet"` for a real result, `""` for a dummy.
+    /// Finish a document fetch: returns `"title\turl\tsnippet\tscore"` for a real result, `""` for a dummy.
+    /// `score` is a BM25 relevance score computed here, on the device, from the full record and each term's true
+    /// document count (which the private keyword lookups already returned), so ranking needs no extra request and
+    /// reveals nothing; the page sorts by it.
     pub fn doc_finish(&mut self, answer: &[u8]) -> Result<String, String> {
         let Some(Pending::Doc(p, real)) = self.pending.take() else {
             return Err("no pending document fetch".to_string());
@@ -290,15 +268,7 @@ impl KeywordSession {
         if !real || rec.is_empty() {
             return Ok(String::new()); // dummy, or a malformed answer (this result is lost)
         }
-        let s = String::from_utf8_lossy(&rec);
-        let mut parts = s.trim_end_matches('\u{0}').splitn(3, '\t');
-        let (t, u, x) = (
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or(""),
-        );
-        let snip: String = x.chars().take(180).collect();
-        Ok(format!("{}\t{}\t{}", oneline(t), oneline(u), oneline(&snip)))
+        Ok(result_line(&rec, &self.terms, &self.postings, self.docs.sqrt_n().pow(2)))
     }
 }
 
@@ -336,6 +306,176 @@ impl KeywordSession {
 
 fn fresh_key(secret: &[u8]) -> Result<[u8; 32], String> {
     secret.try_into().map_err(|_| "secret must be 32 random bytes".to_string())
+}
+
+/// Two-operator mode: the same search, but each lookup goes to TWO independent servers holding the same tables
+/// (`/2pir/answer`, `/kw/2pir/answer`). One gets a uniformly random selection vector, the other the same vector
+/// with the wanted record's bit flipped; XORing their answers gives the record. Neither server alone learns
+/// anything (information-theoretically, no hints, no table download), as long as the two operators do not
+/// collude. Same request shape as [`KeywordSession`]: 3 keyword + `fetches()` document lookups per search.
+/// Answers cannot be checked against digests here (nothing is downloaded); that is the trade.
+#[wasm_bindgen]
+pub struct TwoServerSearch {
+    n_docs: usize,
+    n_kw: usize,
+    terms: Vec<String>,
+    postings: Vec<Option<(Vec<u32>, usize)>>,
+    plan: Vec<usize>,
+    real: usize,
+    pending: Option<(Option<[u8; keyword::FP_LEN]>, bool)>, // keyword fingerprint (None: dummy or a doc), real doc
+}
+
+#[wasm_bindgen]
+impl TwoServerSearch {
+    /// `n_docs n_kw` as served at `/2pir/sizes` (both operators must report the same).
+    #[wasm_bindgen(constructor)]
+    pub fn new(n_docs: u32, n_kw: u32) -> Result<TwoServerSearch, String> {
+        if n_docs < 4 || n_kw < 4 {
+            return Err("tables too small".to_string());
+        }
+        Ok(Self { n_docs: n_docs as usize, n_kw: n_kw as usize, terms: Vec::new(), postings: Vec::new(), plan: Vec::new(), real: 0, pending: None })
+    }
+
+    /// Start a search; then `kw_begin`/`kw_finish` for each of the returned number of slots.
+    pub fn start(&mut self, query: &str) -> u32 {
+        let mut t = keyword::terms(query);
+        t.truncate(TERMS_PER_SEARCH);
+        (self.terms, self.real, self.pending) = (t, 0, None);
+        self.postings.clear();
+        self.plan.clear();
+        TERMS_PER_SEARCH as u32
+    }
+
+    /// Both operators' requests for keyword slot `slot`: `[len of A:u32][A][B]`; POST A to the first operator's
+    /// `/kw/2pir/answer` and B to the second's. `noise`: at least `ceil(n_kw / 8)` fresh random bytes.
+    pub fn kw_begin(&mut self, slot: u32, rnd: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
+        let (bucket, fp) = match self.terms.get(slot as usize) {
+            Some(t) => {
+                let (b, fp) = keyword::locate(t, self.n_kw);
+                (b, Some(fp))
+            }
+            None => (rnd as usize % self.n_kw, None),
+        };
+        self.pending = Some((fp, false));
+        two_queries(self.n_kw, bucket, noise)
+    }
+
+    /// Finish a keyword lookup with both operators' answers.
+    pub fn kw_finish(&mut self, a: &[u8], b: &[u8]) -> Result<(), String> {
+        let Some((fp, _)) = self.pending.take() else { return Err("no pending keyword fetch".to_string()) };
+        let Some(fp) = fp else { return Ok(()) };
+        let bucket = if a.len() == b.len() { asac_pir::two_server::combine(a, b) } else { Vec::new() };
+        self.postings.push(if bucket.is_empty() { Some((Vec::new(), usize::MAX)) } else { keyword::find_with_len(&bucket, &fp) });
+        Ok(())
+    }
+
+    /// Plan the document lookups (same rule and count as [`KeywordSession::plan_docs`]).
+    pub fn plan_docs(&mut self, rnd: u32) -> u32 {
+        let k = self.fetches() as usize;
+        let s = (self.n_docs as f64).sqrt() as usize;
+        (self.plan, self.real) = plan(&self.terms, &self.postings, self.n_docs, k, s + 1, rnd);
+        k as u32
+    }
+
+    /// Document lookups per search: a corpus constant.
+    pub fn fetches(&self) -> u32 {
+        MAX_FETCHES.min((self.n_docs as f64).sqrt() as usize) as u32
+    }
+
+    /// Both operators' requests for planned document `j` (`[len of A][A][B]`, to `/2pir/answer`).
+    pub fn doc_begin(&mut self, j: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
+        let &i = self.plan.get(j as usize).ok_or_else(|| "call plan_docs first".to_string())?;
+        self.pending = Some((None, (j as usize) < self.real));
+        two_queries(self.n_docs, i, noise)
+    }
+
+    /// `"title\turl\tsnippet\tscore"` for a real result, `""` for a dummy.
+    pub fn doc_finish(&mut self, a: &[u8], b: &[u8]) -> Result<String, String> {
+        let Some((_, real)) = self.pending.take() else { return Err("no pending document fetch".to_string()) };
+        if !real || a.len() != b.len() {
+            return Ok(String::new());
+        }
+        let rec = asac_pir::two_server::combine(a, b);
+        Ok(result_line(&rec, &self.terms, &self.postings, self.n_docs))
+    }
+}
+
+/// Two-server requests for record `i` of `n`: random vector A from `noise`, B = A with bit `i` flipped.
+fn two_queries(n: usize, i: usize, noise: &[u8]) -> Result<Vec<u8>, String> {
+    let bytes = noise.get(..n.div_ceil(8)).ok_or_else(|| format!("noise must be at least {} random bytes", n.div_ceil(8)))?;
+    let r0: Vec<bool> = (0..n).map(|k| bytes[k / 8] >> (k % 8) & 1 == 1).collect();
+    let (q0, q1) = asac_pir::two_server::make_queries(n, i, &r0);
+    let (a, b) = (asac_pir::wire::encode_select(&q0), asac_pir::wire::encode_select(&q1));
+    Ok([&(a.len() as u32).to_le_bytes()[..], &a, &b].concat())
+}
+
+/// Real matches (AND of the terms; a cut posting list is never used as a filter) first, padded to `k` with
+/// distinct dummies walked with `step` from `rnd`. Returns (indices to fetch, how many are real).
+fn plan(
+    terms: &[String],
+    postings: &[Option<(Vec<u32>, usize)>],
+    n: usize,
+    k: usize,
+    step: usize,
+    rnd: u32,
+) -> (Vec<usize>, usize) {
+    // None if any term is absent from the index: then no document has every term.
+    let found: Option<Vec<&(Vec<u32>, usize)>> = postings.iter().map(Option::as_ref).collect();
+    let mut real: Vec<usize> = match found {
+        Some(lists) if !lists.is_empty() && !terms.is_empty() => {
+            let complete: Vec<&Vec<u32>> =
+                lists.iter().filter(|(ids, total)| *total <= ids.len()).map(|(ids, _)| ids).collect();
+            let base = complete.first().copied().unwrap_or(&lists[0].0);
+            base.iter()
+                .filter(|d| complete.iter().all(|c| c.contains(d)))
+                .map(|&d| d as usize)
+                .filter(|&d| d < n)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    real.dedup();
+    real.truncate(k);
+    let n_real = real.len();
+    let mut i = rnd as usize % n;
+    while real.len() < k {
+        if !real.contains(&i) {
+            real.push(i);
+        }
+        i = (i + step) % n;
+    }
+    (real, n_real)
+}
+
+/// BM25 (k1 = 1.2, no length normalisation: records are capped) of the search terms in a record, title terms
+/// counted twice. idf from each term's true document count; a term whose count is unknown weighs 1.
+fn bm25(terms: &[String], postings: &[Option<(Vec<u32>, usize)>], n: usize, title: &str, text: &str) -> f64 {
+    const K1: f64 = 1.2;
+    let count = |hay: &str, term: &str| -> f64 {
+        hay.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| *w == term).count() as f64
+    };
+    terms
+        .iter()
+        .zip(postings.iter().map(|p| p.as_ref().map(|(_, total)| *total)))
+        .map(|(term, df)| {
+            let idf = match df {
+                Some(df) if df != usize::MAX => (1.0 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln(),
+                _ => 1.0,
+            };
+            let tf = count(text, term) + count(title, term);
+            idf * tf * (K1 + 1.0) / (tf + K1)
+        })
+        .sum()
+}
+
+/// `"title\turl\tsnippet\tscore"` for a fetched record (`"title\turl\ttext"`), scored on the device.
+fn result_line(rec: &[u8], terms: &[String], postings: &[Option<(Vec<u32>, usize)>], n: usize) -> String {
+    let s = String::from_utf8_lossy(rec);
+    let mut parts = s.trim_end_matches('\u{0}').splitn(3, '\t');
+    let (t, u, x) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let snip: String = x.chars().take(180).collect();
+    let score = bm25(terms, postings, n, t, x);
+    format!("{}\t{}\t{}\t{score:.4}", oneline(t), oneline(u), oneline(&snip))
 }
 
 /// The wire batch for a query, or a same-shaped fake one when its hints ran out.
@@ -391,6 +531,23 @@ fn split_frames(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
         buf = &buf[4 + len..];
     }
     Some(out)
+}
+
+/// Check the server's signed corpus-version log (`/log`, key from `/log/key`) against the version it served.
+/// `known_head`: what this returned last time for this server, or "". Returns `"ok <head>"` (remember the head)
+/// or `"error: <reason>"`: a bad signature, a version that is not the log's newest, or a rewritten history (a
+/// fork, the sign of one user being shown a different corpus).
+#[wasm_bindgen]
+pub fn check_version_log(log: &str, key_hex: &str, version: &str, known_head: &str) -> String {
+    let key: Option<[u8; 32]> = (key_hex.trim().len() == 64)
+        .then(|| (0..32).map(|i| u8::from_str_radix(&key_hex.trim()[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>())
+        .flatten()
+        .and_then(|v| v.try_into().ok());
+    let Some(key) = key else { return "error: bad log key".to_string() };
+    match asac_pir::versionlog::check(log, &key, version, known_head) {
+        Ok(head) => format!("ok {head}"),
+        Err(e) => format!("error: {e}"),
+    }
 }
 
 /// Self-contained PIR demo (no server): build a tiny DB from newline-separated `records` and privately fetch
@@ -537,6 +694,72 @@ mod tests {
         let every = refresh_every(&sess.docs);
         assert!(due_at.iter().enumerate().all(|(k, &r)| r + 1 == every * (k as u32 + 1)), "{due_at:?} every {every}");
         assert!(sess.refresh_docs(&dw, &[4u8; 31]).is_err(), "secret must be 32 bytes");
+    }
+
+    #[test]
+    fn two_operator_search_finds_results_with_a_constant_shape() {
+        use asac_pir::two_server::{TwoServerDb, TwoServerServer};
+        use asac_pir::wire::decode_select;
+        let mut docs = table(&["Tor History\thttps://tp.org/history\tonion routing", "Pie\thttps://p\tbutter"]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let (d2, k2) = (TwoServerDb::from_records(&docs), TwoServerDb::from_records(&kw));
+        let mut s = TwoServerSearch::new(docs.len() as u32, kw.len() as u32).unwrap();
+        let noise = vec![0xa7u8; 1024];
+        let ask = |db: &TwoServerDb, req: &[u8]| {
+            let la = u32::from_le_bytes(req[..4].try_into().unwrap()) as usize;
+            let (a, b) = (&req[4..4 + la], &req[4 + la..]);
+            let (qa, qb) = (decode_select(a, db.len()).unwrap(), decode_select(b, db.len()).unwrap());
+            assert_eq!(qa.iter().zip(&qb).filter(|(x, y)| x != y).count(), 1, "the vectors differ in one bit");
+            assert!(qa.iter().filter(|&&x| x).count() > 1, "each operator sees a random-looking vector");
+            (TwoServerServer::new(db).answer(&qa), TwoServerServer::new(db).answer(&qb))
+        };
+        let mut shapes = Vec::new();
+        for q in ["onion", "zebra"] {
+            let mut sent = 0;
+            for slot in 0..s.start(q) {
+                let (a, b) = ask(&k2, &s.kw_begin(slot, slot, &noise).unwrap());
+                s.kw_finish(&a, &b).unwrap();
+                sent += 1;
+            }
+            let mut hits = Vec::new();
+            for j in 0..s.plan_docs(5) {
+                let (a, b) = ask(&d2, &s.doc_begin(j, &noise).unwrap());
+                let r = s.doc_finish(&a, &b).unwrap();
+                if !r.is_empty() { hits.push(r); }
+                sent += 1;
+            }
+            assert_eq!(hits.len(), usize::from(q == "onion"), "{q}: {hits:?}");
+            shapes.push(sent);
+        }
+        assert_eq!(shapes[0], shapes[1], "request count does not depend on the query");
+    }
+
+    #[test]
+    fn results_are_ranked_on_the_device() {
+        let mut docs = table(&[
+            "Gardening\thttps://g\tone mention of onion here",
+            "Onion Routing\thttps://o\tonion layers onion relays onion",
+        ]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[2u8; 64], String::new()).unwrap();
+        let (hits, _) = search(&mut sess, "onion", &docs, &kw);
+        let score = |h: &String| h.rsplit('\t').next().unwrap().parse::<f64>().unwrap();
+        let (garden, routing) = (hits.iter().find(|h| h.starts_with("Gardening")).unwrap(), hits.iter().find(|h| h.starts_with("Onion")).unwrap());
+        assert!(score(routing) > score(garden), "the page about the term ranks first: {hits:?}");
+    }
+
+    #[test]
+    fn the_version_log_is_checked_in_the_browser() {
+        let k = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let mut log = String::new();
+        log += &asac_pir::versionlog::next_line(&log, "v1", 1, &k).unwrap();
+        let key = asac_pir::versionlog::key_hex(&k);
+        let ok = check_version_log(&log, &key, "v1", "");
+        assert!(ok.starts_with("ok 0:"), "{ok}");
+        assert!(check_version_log(&log, &key, "v2", "").starts_with("error:"));
+        assert!(check_version_log(&log, "zz", "v1", "").starts_with("error: bad log key"));
     }
 
     #[test]

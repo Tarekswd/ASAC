@@ -28,6 +28,7 @@ use asac_crawler::{crawl, CrawlConfig, CrawledDoc};
 use asac_fetch::TorFetcher;
 use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend, Verdict};
 use asac_pir::single_server::{Server, SingleServerDb};
+use asac_pir::two_server::{TwoServerDb, TwoServerServer};
 use asac_pir::{keyword, versionlog, wire};
 use asac_rank::Authority;
 use asac_site::handle;
@@ -271,6 +272,11 @@ struct PirCorpus {
     /// The signed corpus-version log and its public key (hex), served at `/log` and `/log/key`.
     log: String,
     log_key: String,
+    /// The same two tables for two-operator mode (`/2pir/...`): a client sends a random selection vector to this
+    /// server and its complement-by-one to a second, independent operator, so neither learns anything unless the
+    /// two collude. No hints, no download.
+    docs2: TwoServerDb,
+    kw2: TwoServerDb,
 }
 
 impl PirCorpus {
@@ -297,6 +303,8 @@ impl PirCorpus {
             kw_wire: wire::encode_records(&kw),
             log: String::new(),
             log_key: String::new(),
+            docs2: TwoServerDb::from_records(&records),
+            kw2: TwoServerDb::from_records(&kw),
             records,
             db,
             kw,
@@ -309,6 +317,7 @@ impl PirCorpus {
         matches!(
             target,
             "/version" | "/records" | "/answer" | "/kw/records" | "/kw/answer" | "/log" | "/log/key" | "/stats"
+                | "/2pir/sizes" | "/2pir/answer" | "/kw/2pir/answer"
         )
     }
 
@@ -319,6 +328,14 @@ impl PirCorpus {
             "/log" => ("200 OK", Cow::Borrowed(self.log.as_bytes())),
             "/log/key" => ("200 OK", Cow::Borrowed(self.log_key.as_bytes())),
             "/stats" => ("200 OK", Cow::Owned(STATS.report().into_bytes())),
+            "/2pir/sizes" => ("200 OK", Cow::Owned(format!("{} {}", self.records.len(), self.kw.len()).into_bytes())),
+            "/2pir/answer" | "/kw/2pir/answer" if method == "POST" => {
+                let db = if target.starts_with("/kw") { &self.kw2 } else { &self.docs2 };
+                match wire::decode_select(body, db.len()) {
+                    Ok(sel) => ("200 OK", Cow::Owned(TwoServerServer::new(db).answer(&sel))),
+                    Err(why) => ("400 Bad Request", Cow::Borrowed(why.as_bytes())),
+                }
+            }
             "/kw/records" | "/kw/answer" => {
                 pir_response(method, &target[3..], body, self.kw.len(), &self.kw_wire, &self.kw_db)
             }
@@ -484,7 +501,7 @@ where
             .await
             .map_err(|_| anyhow!("request read timed out"))??;
         let (status, out) = pir.route(&method, &target, &body);
-        if target == "/kw/answer" && status == "200 OK" {
+        if matches!(target.as_str(), "/kw/answer" | "/kw/2pir/answer") && status == "200 OK" {
             STATS.count_lookup(); // a count only: no time, path, body or address is kept
         }
         stream.write_all(binary_head(status, out.len()).as_bytes()).await?;
@@ -844,6 +861,23 @@ mod tests {
         assert!(versionlog::check(&c.log, &key, &a.version, "").is_err(), "an old version is not current");
         assert_eq!(&*c.route("GET", "/log/key", &[]).1, c.log_key.as_bytes());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_operators_answer_a_record_neither_can_see() {
+        let docs: Vec<CrawledDoc> = (0..20).map(|i| CrawledDoc { url: format!("http://a/{i}"), title: format!("Doc {i}"), text: "x".into(), links: vec![], body: "x".into(), media: vec![] }).collect();
+        let pir = PirCorpus::from_docs(&docs); // both operators hold the same corpus
+        let n = pir.records.len();
+        let want = 7;
+        let r0: Vec<bool> = (0..n).map(|k| k % 3 == 0).collect();
+        let (q0, q1) = asac_pir::two_server::make_queries(n, want, &r0);
+        let ask = |q: &[bool]| pir.route("POST", "/2pir/answer", &wire::encode_select(q)).1.into_owned();
+        let rec = asac_pir::two_server::combine(&ask(&q0), &ask(&q1));
+        let mut expect = pir.records[want].clone();
+        expect.resize(rec.len(), 0);
+        assert_eq!(rec, expect);
+        assert_eq!(pir.route("POST", "/2pir/answer", &[1, 2, 3]).0, "400 Bad Request");
+        assert_eq!(&*pir.route("GET", "/2pir/sizes", &[]).1, format!("{} {}", n, pir.kw.len()).as_bytes());
     }
 
     #[test]

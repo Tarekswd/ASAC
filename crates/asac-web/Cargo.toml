@@ -19,4 +19,7 @@ asac-pir = { path = "../asac-pir" }
 asac-mix = { path = "../asac-mix" }
 asac-decoy = { path = "../asac-decoy" }
 
+[dev-dependencies]
+ed25519-dalek = "2"
+
 [workspace]
