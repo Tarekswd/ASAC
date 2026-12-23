@@ -10,7 +10,7 @@ description = "Signed-pseudonym post board for ASAC: people publish facts/opinio
 
 [dependencies]
 asac-safety = { path = "../asac-safety" }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # Proof-of-work on submissions (anonymous spam cost): one BLAKE3 hash to check.
 blake3 = "1.8"
 getrandom = "0.2"

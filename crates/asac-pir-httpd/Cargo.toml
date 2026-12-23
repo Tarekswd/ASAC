@@ -11,7 +11,7 @@ description = "Localhost dev endpoint for the split PIR path (MILESTONES.md M2 /
 [dependencies]
 asac-pir = { path = "../asac-pir" }
 # The demo version log is signed with a fixed, PUBLIC dev key (never use it for a real server).
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 [lints]
 workspace = true
