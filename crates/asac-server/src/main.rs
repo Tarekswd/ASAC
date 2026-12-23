@@ -277,6 +277,11 @@ struct PirCorpus {
     /// two collude. No hints, no download.
     docs2: TwoServerDb,
     kw2: TwoServerDb,
+    /// `/records.delta` and `/kw/records.delta`: `[previous version: 16 bytes][wire::encode_delta]`, when this
+    /// corpus kept the previous one's table shape. Clients on the previous version apply it instead of
+    /// downloading the whole table again.
+    records_delta: Option<Vec<u8>>,
+    kw_delta: Option<Vec<u8>>,
 }
 
 impl PirCorpus {
@@ -305,6 +310,8 @@ impl PirCorpus {
             log_key: String::new(),
             docs2: TwoServerDb::from_records(&records),
             kw2: TwoServerDb::from_records(&kw),
+            records_delta: None,
+            kw_delta: None,
             records,
             db,
             kw,
@@ -313,11 +320,19 @@ impl PirCorpus {
         }
     }
 
+    /// Attach the deltas from `prev` (the corpus this one replaces), where the table shape allows one.
+    fn with_delta_from(mut self, prev: &PirCorpus) -> Self {
+        let tagged = |d: Vec<u8>| [prev.version.as_bytes(), &d].concat();
+        self.records_delta = wire::encode_delta(&prev.records, &self.records).map(tagged);
+        self.kw_delta = wire::encode_delta(&prev.kw, &self.kw).map(tagged);
+        self
+    }
+
     fn is_route(target: &str) -> bool {
         matches!(
             target,
             "/version" | "/records" | "/answer" | "/kw/records" | "/kw/answer" | "/log" | "/log/key" | "/stats"
-                | "/2pir/sizes" | "/2pir/answer" | "/kw/2pir/answer"
+                | "/2pir/sizes" | "/2pir/answer" | "/kw/2pir/answer" | "/records.delta" | "/kw/records.delta"
         )
     }
 
@@ -328,6 +343,13 @@ impl PirCorpus {
             "/log" => ("200 OK", Cow::Borrowed(self.log.as_bytes())),
             "/log/key" => ("200 OK", Cow::Borrowed(self.log_key.as_bytes())),
             "/stats" => ("200 OK", Cow::Owned(STATS.report().into_bytes())),
+            "/records.delta" | "/kw/records.delta" => {
+                let d = if target.starts_with("/kw") { &self.kw_delta } else { &self.records_delta };
+                match d {
+                    Some(d) => ("200 OK", Cow::Borrowed(d)),
+                    None => ("404 Not Found", Cow::Borrowed(b"no delta: download the table")),
+                }
+            }
             "/2pir/sizes" => ("200 OK", Cow::Owned(format!("{} {}", self.records.len(), self.kw.len()).into_bytes())),
             "/2pir/answer" | "/kw/2pir/answer" if method == "POST" => {
                 let db = if target.starts_with("/kw") { &self.kw2 } else { &self.docs2 };
@@ -401,7 +423,8 @@ fn spawn_recrawl(
             }
             // Rebuild the PIR corpus from this crawl so /records and /answer track the refreshed index.
             if let Ok(mut slot) = pir.write() {
-                *slot = Arc::new(log.record(PirCorpus::from_docs(&docs)));
+                let fresh = PirCorpus::from_docs(&docs).with_delta_from(&slot);
+                *slot = Arc::new(log.record(fresh));
             }
             eprintln!("re-crawled {} page(s)", docs.len());
         }

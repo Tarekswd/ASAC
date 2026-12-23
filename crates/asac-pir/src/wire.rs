@@ -42,6 +42,75 @@ pub fn decode_select(buf: &[u8], n: usize) -> Result<Vec<bool>, &'static str> {
     Ok(bits[..n].to_vec())
 }
 
+/// One changed record in a table delta: its index, the new record, and `old XOR new` padded to the width.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeltaEntry {
+    pub index: usize,
+    pub record: Vec<u8>,
+    pub xor: Vec<u8>,
+}
+
+/// The change from table `old` to table `new` when both have the same record count and width (a re-crawl that
+/// kept the table's shape): `[n][width][count]` then per changed record `[index][len][new bytes][xor: width]`.
+/// `None` when the shape changed (clients then download the whole table). Public and the same for every client.
+pub fn encode_delta(old: &[Vec<u8>], new: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let width = |t: &[Vec<u8>]| t.iter().map(Vec::len).max().unwrap_or(0);
+    let w = width(new);
+    if old.len() != new.len() || width(old) != w {
+        return None;
+    }
+    let pad = |r: &[u8]| { let mut p = r.to_vec(); p.resize(w, 0); p };
+    let changed: Vec<usize> = (0..new.len()).filter(|&i| old[i] != new[i]).collect();
+    let mut out = Vec::new();
+    for v in [new.len(), w, changed.len()] {
+        out.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    for i in changed {
+        out.extend_from_slice(&(i as u32).to_le_bytes());
+        out.extend_from_slice(&(new[i].len() as u32).to_le_bytes());
+        out.extend_from_slice(&new[i]);
+        out.extend(pad(&old[i]).iter().zip(pad(&new[i])).map(|(a, b)| a ^ b));
+    }
+    Some(out)
+}
+
+/// Decode a delta: `(n, width, entries)`. Untrusted: `None` on any truncation, out-of-range index, oversized
+/// record, or trailing bytes.
+pub fn decode_delta(buf: &[u8]) -> Option<(usize, usize, Vec<DeltaEntry>)> {
+    fn take<'a>(buf: &'a [u8], off: &mut usize, k: usize) -> Option<&'a [u8]> {
+        let b = buf.get(*off..*off + k)?;
+        *off += k;
+        Some(b)
+    }
+    let u = |off: &mut usize| take(buf, off, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let mut off = 0;
+    let (n, w, count) = (u(&mut off)?, u(&mut off)?, u(&mut off)?);
+    let mut entries = Vec::with_capacity(count.min(n));
+    for _ in 0..count {
+        let (index, len) = (u(&mut off)?, u(&mut off)?);
+        if index >= n || len > w {
+            return None;
+        }
+        let record = take(buf, &mut off, len)?.to_vec();
+        let xor = take(buf, &mut off, w)?.to_vec();
+        entries.push(DeltaEntry { index, record, xor });
+    }
+    (off == buf.len()).then_some((n, w, entries))
+}
+
+/// Apply a delta to a decoded table (the proxy's copy). `None` if it does not fit the table.
+pub fn apply_delta(old: &[Vec<u8>], delta: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (n, _, entries) = decode_delta(delta)?;
+    if n != old.len() {
+        return None;
+    }
+    let mut new = old.to_vec();
+    for e in entries {
+        new[e.index] = e.record;
+    }
+    Some(new)
+}
+
 /// Encode a record set as `[n][ (len)(bytes) * n ]`.
 pub fn encode_records(records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();

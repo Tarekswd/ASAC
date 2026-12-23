@@ -161,6 +161,40 @@ impl KeywordSession {
         out
     }
 
+    /// Move these hints to the server's next corpus version with a published delta (`/records.delta` for
+    /// `table` 0, `/kw/records.delta` for 1) instead of downloading the table again: every hint containing a
+    /// changed record absorbs `old XOR new`, and that record's digest is replaced. The delta is the same for every
+    /// client, so fetching it reveals nothing. Call `set_version` once both tables are updated (one may be
+    /// re-downloaded with `refresh_docs` / `refresh_kw` when the server has no delta for it).
+    pub fn apply_delta(&mut self, table: u8, delta: &[u8]) -> Result<(), String> {
+        let from = delta.get(..16).ok_or("short delta")?;
+        if from != self.version.as_bytes() {
+            return Err("delta is for another version".to_string());
+        }
+        let (n, w, entries) = asac_pir::wire::decode_delta(&delta[16..]).ok_or("malformed delta")?;
+        let (state, digests) = match table {
+            0 => (&mut self.docs, &mut self.digests[0]),
+            1 => (&mut self.kw, &mut self.digests[1]),
+            _ => return Err("table must be 0 or 1".to_string()),
+        };
+        if n != state.sqrt_n().pow(2) || w != state.width() || digests.len() != n {
+            return Err("delta does not fit these hints".to_string());
+        }
+        for e in &entries {
+            if !state.apply_xor(e.index, &e.xor) {
+                return Err("delta does not fit these hints".to_string());
+            }
+            digests[e.index] = asac_pir::wire::record_digest(&e.record, w);
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    /// The corpus version these hints now match (after `apply_delta` / `refresh_*` for a new version).
+    pub fn set_version(&mut self, version: String) {
+        self.version = version;
+    }
+
     /// How many answers so far failed the digest check: the server (or the path to it) returned a wrong record.
     /// Each such result was dropped, not shown; the page should warn the user if this ever grows.
     pub fn rejected_answers(&self) -> u32 {
@@ -733,6 +767,24 @@ mod tests {
             shapes.push(sent);
         }
         assert_eq!(shapes[0], shapes[1], "request count does not depend on the query");
+    }
+
+    #[test]
+    fn a_published_delta_moves_the_session_to_the_new_corpus() {
+        let (v1, v2) = ("1111111111111111".to_string(), "2222222222222222".to_string());
+        let mut docs = table(&["Old Page\thttps://o\told words", "Pie\thttps://p\tbutter"]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[9u8; 64], v1.clone()).unwrap();
+        let mut new_docs = docs.clone();
+        new_docs[1] = b"Tart\thttps://p\tbutter".to_vec(); // same table shape: a delta exists
+        let delta = asac_pir::wire::encode_delta(&docs, &new_docs).unwrap();
+        assert!(sess.apply_delta(0, &[v2.as_bytes(), &delta].concat()).is_err(), "a delta for another base version");
+        sess.apply_delta(0, &[v1.as_bytes(), &delta].concat()).unwrap();
+        sess.set_version(v2.clone());
+        let (hits, _) = search(&mut sess, "butter", &new_docs, &kw);
+        assert!(hits[0].starts_with("Tart\t"), "the new record decodes and passes its digest: {hits:?}");
+        assert_eq!((sess.rejected_answers(), sess.version()), (0, v2));
     }
 
     #[test]

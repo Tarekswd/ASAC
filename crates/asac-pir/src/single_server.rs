@@ -230,6 +230,32 @@ impl ClientState {
         self.equations.first().map_or(0, |e| e.parity.len())
     }
 
+    /// Update the hints for one changed record: `xor` = old record XOR new record (padded to the width). Every
+    /// hint whose set contains `index` absorbs the change, so later answers from the NEW table decode correctly,
+    /// with no re-download and no new hints (a re-crawl that changed a few records costs only their deltas).
+    /// Returns false (and changes nothing) for an index or width that does not fit these hints.
+    pub fn apply_xor(&mut self, index: usize, xor: &[u8]) -> bool {
+        let s = self.sqrt_n;
+        if index >= s * s || xor.len() != self.width() {
+            return false;
+        }
+        let (c, o) = (index / s, index % s);
+        for e in self.equations.iter_mut().filter(|e| e.offsets[c] == o) {
+            xor_into(&mut e.parity, xor);
+        }
+        for (hole, bs) in self.backups.iter_mut().enumerate() {
+            if hole != c {
+                for b in bs.iter_mut().filter(|b| b.offsets[c] == o) {
+                    xor_into(&mut b.parity_without_hole, xor);
+                }
+            }
+        }
+        for r in self.replacements[c].iter_mut().filter(|r| r.index == index) {
+            xor_into(&mut r.value, xor);
+        }
+        true
+    }
+
     /// sqrt(n) of the database these hints were built for (so n = sqrt_n^2).
     pub fn sqrt_n(&self) -> usize {
         self.sqrt_n
@@ -670,6 +696,31 @@ pub fn logical_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delta_updates_hints_so_the_new_table_decodes() {
+        let old: Vec<Vec<u8>> = (0..64).map(|k| format!("record-{k:03}").into_bytes()).collect();
+        let mut new = old.clone();
+        new[5] = b"changed-05".to_vec();
+        new[40] = b"other-0040".to_vec();
+        let delta = crate::wire::encode_delta(&old, &new).unwrap();
+        let (_, _, entries) = crate::wire::decode_delta(&delta).unwrap();
+        assert_eq!(entries.len(), 2, "only changed records travel");
+        let mut st = preprocess(&SingleServerDb::from_records(&old), Params::lean(8), 11);
+        for e in &entries {
+            assert!(st.apply_xor(e.index, &e.xor));
+        }
+        let db = SingleServerDb::from_records(&new);
+        for i in [5, 40, 6, 63] {
+            let q = query_begin(&mut st, i).unwrap();
+            let ans = Server::new(&db).answer(q.indices());
+            let mut want = new[i].clone();
+            want.resize(db.width, 0);
+            assert_eq!(query_finish(&mut st, q, &ans), want, "record {i}");
+        }
+        assert_eq!(crate::wire::apply_delta(&old, &delta).unwrap(), new);
+        assert!(crate::wire::encode_delta(&old, &old[..63]).is_none(), "shape changed: no delta");
+    }
 
     #[test]
     fn a_wrong_length_answer_is_rejected_and_hints_stay_restorable() {
