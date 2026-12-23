@@ -23,6 +23,26 @@ pub struct Post {
     pub title: String,
     pub body: String,
     pub sig: String,
+    /// Proof-of-work nonce ([`POW_BITS`]): makes each submission cost the poster ~2^POW_BITS hashes (about a
+    /// second) and the board one, with no identity, account or token. Not covered by the signature.
+    #[serde(default)]
+    pub pow: u64,
+}
+
+/// Leading zero bits a submission's proof-of-work hash must have (~1M hashes at 20). Flooding the queue costs
+/// real compute per post, alongside the onion front's global rate limit and the queue cap.
+pub const POW_BITS: u32 = if cfg!(test) { 8 } else { 20 };
+
+fn pow_hash(sig: &str, nonce: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"asac-board-pow-v1");
+    h.update(sig.as_bytes());
+    h.update(&nonce.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn leading_zero_bits(h: &[u8; 32]) -> u32 {
+    u128::from_be_bytes(h[..16].try_into().unwrap()).leading_zeros()
 }
 
 /// The exact bytes a signature covers: every field but the signature, newline-joined. Changing any of them
@@ -41,6 +61,11 @@ impl Post {
     /// visibly different.
     pub fn fp(&self) -> String {
         self.pubkey.chars().take(8).collect()
+    }
+
+    /// True iff the proof-of-work nonce is valid for this post's signature.
+    pub fn pow_ok(&self) -> bool {
+        leading_zero_bits(&pow_hash(&self.sig, self.pow)) >= POW_BITS
     }
 
     /// True iff `sig` is a valid ed25519 signature by `pubkey` over this post's content. Any tamper fails.
@@ -67,13 +92,16 @@ impl Post {
 pub fn sign(sk: &SigningKey, handle: &str, time: u64, title: &str, body: &str) -> Post {
     let pubkey = to_hex(sk.verifying_key().as_bytes());
     let msg = signed_message(handle, &pubkey, time, title, body);
+    let sig = to_hex(&sk.sign(&msg).to_bytes());
+    let pow = (0u64..).find(|&n| leading_zero_bits(&pow_hash(&sig, n)) >= POW_BITS).unwrap();
     Post {
         handle: handle.to_string(),
         pubkey,
         time,
         title: title.to_string(),
         body: body.to_string(),
-        sig: to_hex(&sk.sign(&msg).to_bytes()),
+        sig,
+        pow,
     }
 }
 
@@ -138,6 +166,9 @@ impl Store {
     pub fn submit(&self, post: &Post) -> Result<String, String> {
         if !post.verify() {
             return Err("invalid signature".into());
+        }
+        if !post.pow_ok() {
+            return Err("missing or invalid proof of work (use `asac-board sign`)".into());
         }
         if post.title.is_empty() || post.body.is_empty() {
             return Err("empty title or body".into());
@@ -288,6 +319,19 @@ mod tests {
         fs::write(&store.pending, line.repeat(MAX_PENDING_POSTS)).unwrap();
         assert!(store.submit(&sign(&kp(), "bob", 5, "more", "text")).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_post_without_proof_of_work_is_refused() {
+        let dir = std::env::temp_dir().join(format!("asac-board-pow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let good = sign(&kp(), "bob", 9, "t", "b");
+        assert!(good.pow_ok());
+        let bad_nonce = (0u64..).find(|&n| !Post { pow: n, ..good.clone() }.pow_ok()).unwrap();
+        assert!(store.submit(&Post { pow: bad_nonce, ..good.clone() }).is_err());
+        assert!(store.submit(&good).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

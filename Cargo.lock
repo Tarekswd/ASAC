@@ -167,6 +167,7 @@ name = "asac-board"
 version = "0.0.0"
 dependencies = [
  "asac-safety",
+ "blake3",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "serde",
@@ -284,6 +285,7 @@ name = "asac-pir"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
 ]
 
 [[package]]
@@ -339,7 +341,9 @@ dependencies = [
  "asac-pir",
  "asac-rank",
  "asac-site",
+ "ed25519-dalek",
  "futures",
+ "getrandom 0.2.17",
  "safelog",
  "tokio",
  "tor-cell",

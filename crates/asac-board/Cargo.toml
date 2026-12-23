@@ -11,6 +11,8 @@ description = "Signed-pseudonym post board for ASAC: people publish facts/opinio
 [dependencies]
 asac-safety = { path = "../asac-safety" }
 ed25519-dalek = "2"
+# Proof-of-work on submissions (anonymous spam cost): one BLAKE3 hash to check.
+blake3 = "1.8"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

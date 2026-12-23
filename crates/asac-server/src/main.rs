@@ -28,7 +28,7 @@ use asac_crawler::{crawl, CrawlConfig, CrawledDoc};
 use asac_fetch::TorFetcher;
 use asac_index::{AsacIndex, AsacReader, ContentFilter, HashMatchBackend, Verdict};
 use asac_pir::single_server::{Server, SingleServerDb};
-use asac_pir::{keyword, wire};
+use asac_pir::{keyword, versionlog, wire};
 use asac_rank::Authority;
 use asac_site::handle;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -38,6 +38,104 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::{config::OnionServiceConfigBuilder, handle_rend_requests, HsNickname};
+
+/// The signed, append-only log of every corpus version served (asac_pir::versionlog; the split-view defence):
+/// `<index dir>/versions.log`, signed with `<index dir>/log.key` (created once from OS randomness, never
+/// served). Clients check the version they are served against it; `/log` and `/log/key` publish it.
+struct VersionLog {
+    path: std::path::PathBuf,
+    key: ed25519_dalek::SigningKey,
+    text: String,
+}
+
+impl VersionLog {
+    fn open(dir: &std::path::Path) -> Result<Self> {
+        let key_path = dir.join("log.key");
+        let seed: [u8; 32] = match std::fs::read(&key_path) {
+            Ok(b) => b.try_into().map_err(|_| anyhow!("{} is not a 32-byte key", key_path.display()))?,
+            Err(_) => {
+                let mut k = [0u8; 32];
+                getrandom::getrandom(&mut k).map_err(|e| anyhow!("no OS randomness: {e}"))?;
+                std::fs::write(&key_path, k)?;
+                k
+            }
+        };
+        let path = dir.join("versions.log");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        Ok(Self { path, key: ed25519_dalek::SigningKey::from_bytes(&seed), text })
+    }
+
+    /// Append `version` if it is new; then stamp the corpus with the log so it is served alongside the tables.
+    fn record(&mut self, mut corpus: PirCorpus) -> PirCorpus {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Some(line) = versionlog::next_line(&self.text, &corpus.version, now, &self.key) {
+            self.text.push_str(&line);
+            if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(line.as_bytes())
+            }) {
+                eprintln!("version log write failed: {e}");
+            }
+        }
+        corpus.log = self.text.clone();
+        corpus.log_key = versionlog::key_hex(&self.key);
+        corpus
+    }
+}
+
+/// Private usage counts (no logs): keyword lookups are counted in memory per UTC day; when a day ends its total
+/// gets Laplace noise (scale [`STATS_NOISE`]) ONCE and only that noisy number is published at `/stats`. One
+/// search changes a day's count by 3 lookups, so whether any single search happened is hidden (event-level
+/// differential privacy, epsilon = 3 / STATS_NOISE per day); a heavy user's total is not.
+struct Stats {
+    day: std::sync::Mutex<DayCount>,
+}
+/// (current day, lookups today, last full day and its noisy total).
+type DayCount = (u64, u64, Option<(u64, i64)>);
+const STATS_NOISE: f64 = 30.0;
+static STATS: Stats = Stats { day: std::sync::Mutex::new((0, 0, None)) };
+
+impl Stats {
+    fn today() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400)
+    }
+    fn count_lookup(&self) {
+        self.tick(Self::today(), 1);
+    }
+    /// Roll the day over if needed (noising the finished day once), then add `n` lookups to `day`.
+    fn tick(&self, day: u64, n: u64) {
+        let Ok(mut g) = self.day.lock() else { return };
+        if g.0 != day {
+            if g.0 != 0 {
+                g.2 = Some((g.0, g.1 as i64 + laplace(STATS_NOISE)));
+            }
+            *g = (day, 0, g.2);
+        }
+        g.1 += n;
+    }
+    fn report(&self) -> String {
+        self.tick(Self::today(), 0);
+        match self.day.lock().ok().and_then(|g| g.2) {
+            Some((day, noisy)) if noisy < -(1 << 40) => format!("day {day}: withheld (no randomness for the noise)\n"),
+            Some((day, noisy)) => format!(
+                "day {day} (days since 1970, UTC): about {} private searches ({noisy} keyword lookups, Laplace noise scale {STATS_NOISE}); today's count is published when the day ends\n",
+                noisy.max(0) / 3
+            ),
+            None => "no full day counted yet\n".to_string(),
+        }
+    }
+}
+
+/// One Laplace(0, b) sample from OS randomness, rounded (0 if randomness fails: then nothing extra is revealed
+/// beyond the exact count, so such a day is withheld instead).
+fn laplace(b: f64) -> i64 {
+    let mut r = [0u8; 8];
+    if getrandom::getrandom(&mut r).is_err() {
+        return i64::MIN / 2; // reported as a negative total, clamped to 0 searches: withheld
+    }
+    let u = (u64::from_le_bytes(r) >> 11) as f64 / (1u64 << 53) as f64 - 0.5; // (-0.5, 0.5)
+    (-b * u.signum() * (1.0 - 2.0 * u.abs()).ln()).round() as i64
+}
 
 /// No partner hash-match backend in this binary; the operator's `blocklist.txt` terms still apply.
 struct NoKnownIllegal;
@@ -127,7 +225,9 @@ fn main() -> Result<()> {
 
     // PIR corpus for the private-query routes (/records, /answer). Shared + swappable like `authority`, so a
     // re-crawl rebuilds it in step with the index.
-    let pir: SharedPir = Arc::new(RwLock::new(Arc::new(PirCorpus::from_docs(&docs))));
+    let mut log = VersionLog::open(&index_dir)?;
+    let pir: SharedPir = Arc::new(RwLock::new(Arc::new(log.record(PirCorpus::from_docs(&docs)))));
+    eprintln!("corpus-version log key: {}", versionlog::key_hex(&log.key));
 
     // A read handle for serving; cloned before the index (writer) moves to the re-crawl thread (if any).
     let reader = Arc::new(index.reader()?);
@@ -144,6 +244,7 @@ fn main() -> Result<()> {
                 interval,
                 authority.clone(),
                 pir.clone(),
+                log,
             );
         }
         None => drop(index),
@@ -167,6 +268,9 @@ struct PirCorpus {
     /// download cost a fresh copy for each of up to MAX_CONCURRENT_REQUESTS readers).
     records_wire: Vec<u8>,
     kw_wire: Vec<u8>,
+    /// The signed corpus-version log and its public key (hex), served at `/log` and `/log/key`.
+    log: String,
+    log_key: String,
 }
 
 impl PirCorpus {
@@ -191,6 +295,8 @@ impl PirCorpus {
         Self {
             records_wire: wire::encode_records(&records),
             kw_wire: wire::encode_records(&kw),
+            log: String::new(),
+            log_key: String::new(),
             records,
             db,
             kw,
@@ -202,7 +308,7 @@ impl PirCorpus {
     fn is_route(target: &str) -> bool {
         matches!(
             target,
-            "/version" | "/records" | "/answer" | "/kw/records" | "/kw/answer"
+            "/version" | "/records" | "/answer" | "/kw/records" | "/kw/answer" | "/log" | "/log/key" | "/stats"
         )
     }
 
@@ -210,6 +316,9 @@ impl PirCorpus {
     fn route(&self, method: &str, target: &str, body: &[u8]) -> (&'static str, Cow<'_, [u8]>) {
         match target {
             "/version" => ("200 OK", Cow::Borrowed(self.version.as_bytes())),
+            "/log" => ("200 OK", Cow::Borrowed(self.log.as_bytes())),
+            "/log/key" => ("200 OK", Cow::Borrowed(self.log_key.as_bytes())),
+            "/stats" => ("200 OK", Cow::Owned(STATS.report().into_bytes())),
             "/kw/records" | "/kw/answer" => {
                 pir_response(method, &target[3..], body, self.kw.len(), &self.kw_wire, &self.kw_db)
             }
@@ -247,6 +356,7 @@ fn spawn_recrawl(
     interval: Duration,
     authority: SharedAuthority,
     pir: SharedPir,
+    mut log: VersionLog,
 ) {
     thread::spawn(move || {
         let fetcher = match TorFetcher::bootstrap(USER_AGENT) {
@@ -274,7 +384,7 @@ fn spawn_recrawl(
             }
             // Rebuild the PIR corpus from this crawl so /records and /answer track the refreshed index.
             if let Ok(mut slot) = pir.write() {
-                *slot = Arc::new(PirCorpus::from_docs(&docs));
+                *slot = Arc::new(log.record(PirCorpus::from_docs(&docs)));
             }
             eprintln!("re-crawled {} page(s)", docs.len());
         }
@@ -374,6 +484,9 @@ where
             .await
             .map_err(|_| anyhow!("request read timed out"))??;
         let (status, out) = pir.route(&method, &target, &body);
+        if target == "/kw/answer" && status == "200 OK" {
+            STATS.count_lookup(); // a count only: no time, path, body or address is kept
+        }
         stream.write_all(binary_head(status, out.len()).as_bytes()).await?;
         stream.write_all(&out).await?; // the stored table bytes, not a copy
         stream.flush().await?;
@@ -711,6 +824,38 @@ mod tests {
         let pir = PirCorpus::from_docs(&kept);
         assert!(pir.records.iter().all(|r| !String::from_utf8_lossy(r).contains("forbiddenword")));
         assert!(pir.records.iter().any(|r| String::from_utf8_lossy(r).contains("clean page")));
+    }
+
+    #[test]
+    fn version_log_is_kept_across_restarts_and_served() {
+        let dir = std::env::temp_dir().join(format!("asac-vlog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let docs = |t: &str| vec![CrawledDoc { url: "http://a/".into(), title: t.into(), text: "x".into(), links: vec![], body: "x".into(), media: vec![] }];
+        let mut log = VersionLog::open(&dir).unwrap();
+        let a = log.record(PirCorpus::from_docs(&docs("one")));
+        let b = log.record(PirCorpus::from_docs(&docs("two")));
+        let key: [u8; 32] = ed25519_dalek::VerifyingKey::from(&log.key).to_bytes();
+        let head = versionlog::check(&b.log, &key, &b.version, "").unwrap();
+        assert!(head.starts_with("1:"), "two versions logged: {head}");
+        let mut again = VersionLog::open(&dir).unwrap(); // a restart keeps the key and the history
+        let c = again.record(PirCorpus::from_docs(&docs("two")));
+        assert_eq!(c.log, b.log, "same version again: nothing appended");
+        assert!(versionlog::check(&c.log, &key, &a.version, "").is_err(), "an old version is not current");
+        assert_eq!(&*c.route("GET", "/log/key", &[]).1, c.log_key.as_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stats_publish_only_a_finished_noisy_day() {
+        let s = Stats { day: std::sync::Mutex::new((0, 0, None)) };
+        s.tick(100, 0);
+        for _ in 0..300 { s.tick(100, 1); }
+        assert!(s.day.lock().unwrap().2.is_none(), "nothing published during the day");
+        s.tick(101, 0);
+        let (day, noisy) = s.day.lock().unwrap().2.unwrap();
+        assert_eq!(day, 100);
+        assert!((noisy - 300).abs() < 2000, "noisy, not wild: {noisy}");
     }
 
     #[test]
