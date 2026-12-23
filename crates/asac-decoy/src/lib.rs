@@ -17,7 +17,16 @@ pub struct DecoyRng {
 }
 
 impl DecoyRng {
-    /// Seed the CSPRNG from a `u64`.
+    /// Seed the CSPRNG with a full 32-byte secret key: use this in deployment (from OS / browser randomness).
+    pub fn from_key(key: [u8; 32]) -> Self {
+        use rand_core::SeedableRng;
+        Self {
+            inner: rand_chacha::ChaCha20Rng::from_seed(key),
+        }
+    }
+
+    /// Seed the CSPRNG from a `u64`: reproducible, for tests and simulations only (2^64 seeds can be searched
+    /// for a known decoy stream far more easily than a 256-bit key).
     pub fn new(seed: u64) -> Self {
         use rand_core::SeedableRng;
         Self {

@@ -189,10 +189,13 @@ impl KeywordSession {
             }
             return Ok(());
         };
-        self.postings.push(match p {
-            Some(p) => keyword::find_with_len(&query_finish(&mut self.kw, p, answer), &fp),
-            // Hints ran out for this term: unknown, so treat it as a cut list (never used as an AND filter).
-            None => Some((Vec::new(), usize::MAX)),
+        // Hints ran out (fake batch) or the answer was malformed (empty record): the term is unknown, so treat it
+        // as a cut list, never used as an AND filter.
+        let bucket = p.map(|p| query_finish(&mut self.kw, p, answer)).unwrap_or_default();
+        self.postings.push(if bucket.is_empty() {
+            Some((Vec::new(), usize::MAX))
+        } else {
+            keyword::find_with_len(&bucket, &fp)
         });
         Ok(())
     }
@@ -261,8 +264,8 @@ impl KeywordSession {
         };
         let Some(p) = p else { return Ok(String::new()) }; // fake batch: this result is lost
         let rec = query_finish(&mut self.docs, p, answer);
-        if !real {
-            return Ok(String::new());
+        if !real || rec.is_empty() {
+            return Ok(String::new()); // dummy, or a malformed answer (this result is lost)
         }
         let s = String::from_utf8_lossy(&rec);
         let mut parts = s.trim_end_matches('\u{0}').splitn(3, '\t');
@@ -383,11 +386,14 @@ pub fn pir_fetch(records: &str, want_index: u32, seed: u32) -> String {
 
 /// Generate one decoy query from newline-separated `terms` (client-side cover for the real query).
 #[wasm_bindgen]
-pub fn decoy_query(terms: &str, seed: u32, max_words: u32) -> String {
+/// `key`: 32 fresh random bytes (`crypto.getRandomValues`); a short seed would let an observer try every seed and
+/// recognise the decoys. Empty string for a bad key or no terms.
+pub fn decoy_query(terms: &str, key: &[u8], max_words: u32) -> String {
     let list: Vec<&str> = terms.split('\n').filter(|t| !t.is_empty()).collect();
+    let Ok(key) = <[u8; 32]>::try_from(key) else { return String::new() };
     match asac_decoy::DecoyGenerator::new(&list) {
         Some(g) => {
-            let mut rng = asac_decoy::DecoyRng::new(seed as u64);
+            let mut rng = asac_decoy::DecoyRng::from_key(key);
             g.one(&mut rng, (max_words as usize).max(1))
         }
         None => String::new(),

@@ -86,7 +86,9 @@ default.
   the term under Shadow (FLAGSHIP-DESIGN.md §7).
 - **O6 — PRNG. Resolved.** `asac-decoy` now uses a **ChaCha20 CSPRNG** (`rand_chacha`) for decoy selection, so
   observing decoys does not reveal the generator state and an adversary cannot predict/filter future decoys;
-  deployment must seed it from an unpredictable source. `asac-mix` keeps a fast non-CSPRNG for delay *sampling*
+  deployment must seed it from an unpredictable source (2026-12-23: the browser's `decoy_query` took a 32-bit seed
+  and `asac-emit` defaulted to seed 1, so their decoys could be recognised by trying seeds; the browser now passes a
+  32-byte key to `DecoyRng::from_key` and `asac-emit` defaults to an OS-random seed). `asac-mix` keeps a fast non-CSPRNG for delay *sampling*
   on purpose: Loopix's resistance comes from the Poisson distribution and cover volume, which are public, not
   from secret delays — so predictable delays do not reveal which sends were real. (Still confirm this
   distribution argument in review.)

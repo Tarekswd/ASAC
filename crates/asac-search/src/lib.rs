@@ -496,7 +496,7 @@ mod tests {
         idx.commit().unwrap();
 
         let vocab = ["ownership", "filler"];
-        let mut corpus = PrivateCorpus::from_index(&idx.reader(), &vocab, 3, 256, 5).unwrap();
+        let mut corpus = PrivateCorpus::from_index(&idx.reader().unwrap(), &vocab, 3, 256, 5).unwrap();
 
         let hits = corpus.search("ownership").unwrap();
         let texts: Vec<String> = hits

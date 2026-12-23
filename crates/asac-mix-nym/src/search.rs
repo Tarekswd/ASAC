@@ -46,6 +46,10 @@ pub const SURBS: u32 = 12;
 /// While a fetch waits, its request is sent again this often: the mixnet can lose a packet (seen live: ~80% loss
 /// on a bad day), and resending the same batch reveals nothing new. Duplicate replies are ignored.
 pub const RESEND: Duration = Duration::from_secs(15);
+/// Largest table a download accepts. The size comes from the service; without a cap a broken or hostile one
+/// (backups may be run by others) could make the proxy queue millions of chunk requests. The real keyword table
+/// is ~3.5 MB.
+pub const MAX_TABLE_BYTES: usize = 64 << 20;
 /// Table bytes per download chunk: REPLY minus frame length, id, version and total.
 pub const CHUNK: usize = REPLY - 4 - 4 - 16 - 4;
 
@@ -272,6 +276,9 @@ impl CoverClient {
         self.filler.lock().unwrap().push_back(p);
         let (version, total, first) =
             parse(tokio::time::timeout(Duration::from_secs(120), rx).await.ok()?.ok()?)?;
+        if total > MAX_TABLE_BYTES {
+            return None;
+        }
         let n = total.div_ceil(CHUNK).max(1);
         let mut parts: Vec<Option<Vec<u8>>> = vec![None; n];
         parts[0] = Some(first);

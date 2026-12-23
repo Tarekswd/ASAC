@@ -237,8 +237,14 @@ metadata</textarea>
     if (due) await saveHints();
   }
 
+  // One search at a time: the session holds one pending lookup, so a second search (or Connect / Forget swapping
+  // the session) mid-search would finish the wrong lookup.
+  let busy = false;
+  const WAIT = "a search is running - try again when it finishes";
+
   // Wipe the whole cache (every endpoint's hints) and the in-memory session.
   $("forget").onclick = () => {
+    if (busy) { $("loadOut").textContent = WAIT; return; }
     sess = null; $("q").disabled = true; $("go").disabled = true; $("results").textContent = ""; $("meta").textContent = "";
     status("idle", "not connected");
     const del = indexedDB.deleteDatabase("asac");
@@ -248,6 +254,7 @@ metadata</textarea>
   };
 
   async function doConnect() {
+    if (busy) { $("loadOut").textContent = WAIT; return; }
     status("busy", "connecting...");
     $("loadOut").textContent = "connecting...";
     try {
@@ -268,6 +275,8 @@ metadata</textarea>
     if (!sess) { $("meta").textContent = "not connected yet - open Settings and press Connect"; return; }
     const q = $("q").value.trim();
     if (!q) return;
+    if (busy) { status("busy", "updating private tables - search again in a moment"); return; }
+    busy = true;
     document.body.classList.add("searched");
     $("go").disabled = true; $("results").textContent = ""; $("meta").textContent = "searching privately...";
     progress(0);
@@ -275,13 +284,19 @@ metadata</textarea>
     let lines;
     try {
       lines = await privateSearch(q);
-      await refreshDue();
     } catch (e) {
       const msg = String(e.message || e);
       $("meta").textContent = msg === UPDATING ? msg : "error: " + msg;
       status(msg === UPDATING ? "busy" : "err", msg === UPDATING ? "index updating" : "search failed");
+      busy = false;
       return;
     } finally { progress(null); $("go").disabled = false; }
+    // After the results are shown: a failed table refresh must not hide them (it is retried after the next search).
+    setTimeout(async () => {
+      try { await refreshDue(); }
+      catch (e) { $("loadOut").textContent = "table refresh failed (will retry): " + (e.message || e); }
+      finally { busy = false; if ($("status").dataset.s === "busy") status("ok", "private search ready"); }
+    });
     status("ok", "private search ready");
     const took = ((performance.now() - t0) / 1000).toFixed(2);
     if (!lines.length) {
@@ -314,7 +329,7 @@ metadata</textarea>
   });
 
   $("decoy").onclick = () =>
-    $("decoyOut").textContent = decoy_query($("terms").value, seed(), ($("mw").value | 0)) || "(no terms)";
+    $("decoyOut").textContent = decoy_query($("terms").value, crypto.getRandomValues(new Uint8Array(32)), ($("mw").value | 0)) || "(no terms)";
   $("delay").onclick = () =>
     $("delayOut").textContent = cover_delay_secs(parseFloat($("rate").value), seed()).toFixed(3) + " s";
 

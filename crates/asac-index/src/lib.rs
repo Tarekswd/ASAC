@@ -14,7 +14,7 @@ use tantivy::directory::MmapDirectory;
 use tantivy::doc;
 use tantivy::query::QueryParser;
 use tantivy::schema::{Field, Schema, STORED, STRING, TEXT};
-use tantivy::{DocAddress, Document, Index, IndexWriter, Score, TantivyDocument, Term};
+use tantivy::{DocAddress, Document, Index, IndexReader, IndexWriter, Score, TantivyDocument, Term};
 
 /// One search hit: the BM25 relevance score and the stored document as JSON.
 pub struct Hit {
@@ -178,12 +178,13 @@ impl AsacIndex {
         doc_bytes: &[u8],
         fetched_at: u64,
     ) -> tantivy::Result<Verdict> {
+        // Drop any previously-committed doc with this URL first, allowed or not: a re-crawl refreshes rather than
+        // dupes, and a page blocked now (new blocklist term, partner hash) leaves the index instead of lingering.
+        self.writer.delete_term(Term::from_field_text(self.url, url));
         let verdict = filter.check(url, doc_bytes, &format!("{title} {body}"));
         if matches!(verdict, Verdict::Block(_)) {
             return Ok(verdict);
         }
-        // Upsert: drop any previously-committed doc with this URL so a re-crawl refreshes rather than dupes.
-        self.writer.delete_term(Term::from_field_text(self.url, url));
         self.writer.add_document(doc!(
             self.title => title,
             self.url => url,
@@ -201,30 +202,33 @@ impl AsacIndex {
     }
 
     /// A cheap, cloneable, `Send + Sync` read handle for serving searches concurrently (e.g. one per request).
-    /// It reflects everything committed so far and keeps reflecting later commits.
-    pub fn reader(&self) -> AsacReader {
-        AsacReader {
+    /// It holds ONE tantivy `IndexReader` (opening one per search re-reads every segment), which reflects
+    /// everything committed so far and reloads itself shortly after each later commit.
+    pub fn reader(&self) -> tantivy::Result<AsacReader> {
+        Ok(AsacReader {
+            reader: self.index.reader()?,
             index: self.index.clone(),
             schema: self.schema.clone(),
             title: self.title,
             body: self.body,
-        }
+        })
     }
 
     /// BM25 search over title + body; returns up to `limit` hits, most relevant first.
     pub fn search(&self, query: &str, limit: usize) -> tantivy::Result<Vec<Hit>> {
-        self.reader().search(query, limit)
+        self.reader()?.search(query, limit)
     }
 
     /// Like [`AsacIndex::search`] but returns each hit's stored fields already parsed out.
     pub fn search_docs(&self, query: &str, limit: usize) -> tantivy::Result<Vec<DocHit>> {
-        self.reader().search_docs(query, limit)
+        self.reader()?.search_docs(query, limit)
     }
 }
 
 /// A read-only, cloneable handle onto an index's committed data. Safe to share across threads/tasks.
 #[derive(Clone)]
 pub struct AsacReader {
+    reader: IndexReader,
     index: Index,
     schema: Schema,
     title: Field,
@@ -234,8 +238,7 @@ pub struct AsacReader {
 impl AsacReader {
     /// BM25 search over title + body; returns up to `limit` hits, most relevant first.
     pub fn search(&self, query: &str, limit: usize) -> tantivy::Result<Vec<Hit>> {
-        let reader = self.index.reader()?;
-        let searcher = reader.searcher();
+        let searcher = self.reader.searcher();
         let parser = QueryParser::for_index(&self.index, vec![self.title, self.body]);
         // An unparseable user query yields no results (never an error) -- so the serving path has no
         // query-derived error to log, upholding the no-query-log policy (PLAN 4.3 #6).
@@ -285,6 +288,37 @@ mod tests {
         fn is_known_illegal(&self, _h: &[u8; 32]) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn a_page_blocked_on_recrawl_leaves_the_index() {
+        let mut idx = AsacIndex::new().unwrap();
+        idx.add(&ContentFilter::new(NoKnownIllegal), "Page", "http://x/p", "harmless words badword", "").unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.search("harmless", 5).unwrap().len(), 1);
+        let later = ContentFilter::new(NoKnownIllegal).block_term("badword");
+        let v = idx.add(&later, "Page", "http://x/p", "harmless words badword", "").unwrap();
+        idx.commit().unwrap();
+        assert!(matches!(v, Verdict::Block(_)));
+        assert_eq!(idx.search("harmless", 5).unwrap().len(), 0, "the old copy must be gone");
+    }
+
+    #[test]
+    fn one_reader_sees_later_commits() {
+        let mut idx = AsacIndex::new().unwrap();
+        let f = ContentFilter::new(NoKnownIllegal);
+        idx.add(&f, "A", "http://x/a", "alpha", "").unwrap();
+        idx.commit().unwrap();
+        let r = idx.reader().unwrap();
+        idx.add(&f, "B", "http://x/b", "alpha beta", "").unwrap();
+        idx.commit().unwrap();
+        let mut seen = 0;
+        for _ in 0..50 {
+            seen = r.search("alpha", 5).unwrap().len();
+            if seen == 2 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(seen, 2, "a long-lived reader reloads after a commit");
     }
 
     #[test]

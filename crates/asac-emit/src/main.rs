@@ -24,7 +24,7 @@ fn main() -> std::io::Result<()> {
     let mut observer = "observer".to_string();
     let mut terms_file: Option<String> = None;
     let mut query: Option<String> = None;
-    let mut seed = 1u64;
+    let mut seed: Option<u64> = None; // --seed N: reproducible (simulations); default: unpredictable
     let mut port = DEFAULT_PORT;
     let mut packet_size = DEFAULT_PACKET_SIZE;
     let mut duration: Option<f64> = None;
@@ -37,7 +37,7 @@ fn main() -> std::io::Result<()> {
             "--port" => port = args.next().and_then(|v| v.parse().ok()).unwrap_or(port),
             "--terms" => terms_file = args.next(),
             "--query" => query = args.next(),
-            "--seed" => seed = args.next().and_then(|v| v.parse().ok()).unwrap_or(seed),
+            "--seed" => seed = args.next().and_then(|v| v.parse().ok()).or(seed),
             "--packet-size" => packet_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(packet_size),
             "--duration" => duration = args.next().and_then(|v| v.parse().ok()),
             _ => {}
@@ -49,6 +49,13 @@ fn main() -> std::io::Result<()> {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_else(|| FALLBACK_TERMS.to_string());
     let terms: Vec<&str> = raw.split_whitespace().collect();
+    let seed_label = seed.map_or("random".to_string(), |s| s.to_string());
+    // Default: std's RandomState keys come from OS randomness, so the decoy stream cannot be replayed from a
+    // known seed (a fixed default of 1 made every decoy predictable).
+    let seed = seed.unwrap_or_else(|| {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now())
+    });
     let mut client = DecoyClient::new(&terms, rate, seed, 3).expect("terms list is non-empty");
     if let Some(q) = &query {
         client.enqueue_real(q);
@@ -58,7 +65,7 @@ fn main() -> std::io::Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.connect(&dest)?;
     eprintln!(
-        "emit -> {dest} rate={rate} seed={seed}{}",
+        "emit -> {dest} rate={rate} seed={seed_label}{}",
         query
             .as_ref()
             .map(|q| format!(" query={q:?}"))

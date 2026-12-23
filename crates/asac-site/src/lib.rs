@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn query_target_renders_the_matching_result() {
         let idx = index();
-        let html = handle(&idx.reader(), "/search?q=memory+safety", 10, &Authority::empty()).unwrap();
+        let html = handle(&idx.reader().unwrap(), "/search?q=memory+safety", 10, &Authority::empty()).unwrap();
         assert!(html.contains("<a href=\"http://site.example/rust\">Rust Language</a>"));
         assert!(
             html.contains("systems programming"),
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn empty_target_shows_home_not_results() {
         let idx = index();
-        let html = handle(&idx.reader(), "/", 10, &Authority::empty()).unwrap();
+        let html = handle(&idx.reader().unwrap(), "/", 10, &Authority::empty()).unwrap();
         assert!(html.contains("<form"));
         assert!(!html.contains("<ol>"), "home page has no results list");
     }
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn no_match_renders_empty_results_page() {
         let idx = index();
-        let html = search_page(&idx.reader(), "zzzznotacorpusword", 10, &Authority::empty()).unwrap();
+        let html = search_page(&idx.reader().unwrap(), "zzzznotacorpusword", 10, &Authority::empty()).unwrap();
         assert!(html.contains("No results"));
     }
 
@@ -156,7 +156,7 @@ mod tests {
             .unwrap();
         idx.commit().unwrap();
 
-        let html = search_page(&idx.reader(), "widgets gadgets", 10, &Authority::empty()).unwrap();
+        let html = search_page(&idx.reader().unwrap(), "widgets gadgets", 10, &Authority::empty()).unwrap();
         let pos_new = html.find("http://new.example/").unwrap();
         let pos_old = html.find("http://old.example/").unwrap();
         assert!(
@@ -202,7 +202,7 @@ mod tests {
             ),
         ];
         let authority = Authority::from_pages(&pages);
-        let html = search_page(&idx.reader(), "widgets gadgets", 10, &authority).unwrap();
+        let html = search_page(&idx.reader().unwrap(), "widgets gadgets", 10, &authority).unwrap();
         let pos_a = html.find("http://a.example/").unwrap();
         let pos_c = html.find("http://c.example/").unwrap();
         assert!(

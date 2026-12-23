@@ -130,6 +130,15 @@ Ordered by how much it blocks an honest "private" claim:
    had none before). (b) A gzip "bomb" could make the crawler expand a few MiB into gigabytes and crash the server;
    decoded bodies are now capped at 8 MiB too. (c) A killed desktop app left its Nym proxy running; the proxy now
    exits when the app's pipe closes, and a proxy that keeps dying is restarted with a growing delay (3 s to 60 s).
+12. **Third audit 2026-12-23 — fixed.** (a) Blocking a page that was already indexed left it in the HTML search; the
+   old copy is now deleted before the filter runs. (b) Approving a board post rewrote the queue and could erase a
+   post submitted at that moment; the queue is now append-only (a published post just drops out of `pending()`), and
+   the cap counts waiting posts (2000). (c) The server re-encoded its 3.4 MB tables for every download and opened a
+   new index reader per HTML search; both are now built once. (d) The page hid finished results when the scheduled
+   table refresh failed; the refresh now runs after the results are shown. (e) A wrong-length PIR answer broke the
+   saved hints; it is now rejected (that result is lost). (f) A Nym table download larger than 64 MiB is refused.
+   (g) Decoys from the browser and `asac-emit` used guessable seeds (PIR-SECURITY O6). (h) Connect / Forget during a
+   search broke that search; they now wait.
 
 ## 7. Deletable local build artifacts
 

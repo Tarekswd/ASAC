@@ -16,6 +16,7 @@
 //!
 //! Usage: `cargo run -p asac-server -- <nickname> <seed-http-url> [more seeds...]`
 
+use std::borrow::Cow;
 use std::process::exit;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -129,7 +130,7 @@ fn main() -> Result<()> {
     let pir: SharedPir = Arc::new(RwLock::new(Arc::new(PirCorpus::from_docs(&docs))));
 
     // A read handle for serving; cloned before the index (writer) moves to the re-crawl thread (if any).
-    let reader = Arc::new(index.reader());
+    let reader = Arc::new(index.reader()?);
 
     // Optional scheduled re-crawl (ASAC_RECRAWL_SECS=N): refreshes the index in the background while serving;
     // tantivy readers see each commit and the authority table is recomputed. Without it, the index and
@@ -162,6 +163,10 @@ struct PirCorpus {
     kw: Vec<Vec<u8>>,
     kw_db: SingleServerDb,
     version: String,
+    /// `/records` and `/kw/records` bodies, encoded once per crawl (the keyword table is ~3.4 MB: encoding it per
+    /// download cost a fresh copy for each of up to MAX_CONCURRENT_REQUESTS readers).
+    records_wire: Vec<u8>,
+    kw_wire: Vec<u8>,
 }
 
 impl PirCorpus {
@@ -184,6 +189,8 @@ impl PirCorpus {
         let kw_db = SingleServerDb::from_records(&kw);
         let version = keyword::corpus_version(&records, &kw);
         Self {
+            records_wire: wire::encode_records(&records),
+            kw_wire: wire::encode_records(&kw),
             records,
             db,
             kw,
@@ -200,11 +207,13 @@ impl PirCorpus {
     }
 
     /// Answer a PIR route (see [`is_route`](Self::is_route)).
-    fn route(&self, method: &str, target: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
+    fn route(&self, method: &str, target: &str, body: &[u8]) -> (&'static str, Cow<'_, [u8]>) {
         match target {
-            "/version" => ("200 OK", self.version.clone().into_bytes()),
-            "/kw/records" | "/kw/answer" => pir_response(method, &target[3..], body, &self.kw, &self.kw_db),
-            _ => pir_response(method, target, body, &self.records, &self.db),
+            "/version" => ("200 OK", Cow::Borrowed(self.version.as_bytes())),
+            "/kw/records" | "/kw/answer" => {
+                pir_response(method, &target[3..], body, self.kw.len(), &self.kw_wire, &self.kw_db)
+            }
+            _ => pir_response(method, target, body, self.records.len(), &self.records_wire, &self.db),
         }
     }
 }
@@ -365,7 +374,8 @@ where
             .await
             .map_err(|_| anyhow!("request read timed out"))??;
         let (status, out) = pir.route(&method, &target, &body);
-        stream.write_all(&http_binary(status, &out)).await?;
+        stream.write_all(binary_head(status, out.len()).as_bytes()).await?;
+        stream.write_all(&out).await?; // the stored table bytes, not a copy
         stream.flush().await?;
         stream.close().await?;
         return Ok(());
@@ -410,21 +420,23 @@ fn doc_slot(i: usize, sqrt: usize) -> usize {
 
 /// Answer a PIR route. The index batch is untrusted; `wire::decode_indices` bounds-checks it (< n) and caps
 /// its size before `Server::answer`, which would otherwise panic out of range.
-fn pir_response(
+/// `n` records, `records_wire` their `/records` encoding (served as is).
+fn pir_response<'a>(
     method: &str,
     target: &str,
     body: &[u8],
-    records: &[Vec<u8>],
+    n: usize,
+    records_wire: &'a [u8],
     db: &SingleServerDb,
-) -> (&'static str, Vec<u8>) {
+) -> (&'static str, Cow<'a, [u8]>) {
     match (method, target) {
-        ("OPTIONS", _) => ("204 No Content", Vec::new()),
-        ("GET", "/records") => ("200 OK", wire::encode_records(records)),
-        ("POST", "/answer") => match wire::decode_indices(body, records.len()) {
-            Ok(idx) => ("200 OK", Server::new(db).answer(&idx)),
-            Err(why) => ("400 Bad Request", why.as_bytes().to_vec()),
+        ("OPTIONS", _) => ("204 No Content", Cow::Borrowed(&[])),
+        ("GET", "/records") => ("200 OK", Cow::Borrowed(records_wire)),
+        ("POST", "/answer") => match wire::decode_indices(body, n) {
+            Ok(idx) => ("200 OK", Cow::Owned(Server::new(db).answer(&idx))),
+            Err(why) => ("400 Bad Request", Cow::Borrowed(why.as_bytes())),
         },
-        _ => ("404 Not Found", b"not found".to_vec()),
+        _ => ("404 Not Found", Cow::Borrowed(b"not found")),
     }
 }
 
@@ -470,17 +482,13 @@ async fn read_request_body<S: AsyncRead + Unpin>(stream: &mut S, head: &[u8]) ->
     Ok(body)
 }
 
-/// Wrap bytes in an HTTP/1.1 response with an octet-stream type and CORS (so the wasm page can call it).
-fn http_binary(status: &str, body: &[u8]) -> Vec<u8> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+/// The HTTP/1.1 response head for a `len`-byte octet-stream body, with CORS (so the wasm page can call it).
+fn binary_head(status: &str, len: usize) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\n\
 Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    out
+Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
+    )
 }
 
 /// Read until the end of the HTTP request head (`\r\n\r\n`), EOF, or a sanity cap.
@@ -576,24 +584,26 @@ mod tests {
             b"dddd".to_vec(),
         ];
         let db = SingleServerDb::from_records(&records);
+        let w = wire::encode_records(&records);
+        let n = records.len();
         // GET /records round-trips the record set
-        let (st, body) = pir_response("GET", "/records", &[], &records, &db);
+        let (st, body) = pir_response("GET", "/records", &[], n, &w, &db);
         assert_eq!(st, "200 OK");
         assert_eq!(wire::decode_records(&body), Some(records.clone()));
         // POST /answer returns the XOR of the requested records
         let batch = wire::encode_indices(&[0, 1]);
-        let (st2, ans) = pir_response("POST", "/answer", &batch, &records, &db);
+        let (st2, ans) = pir_response("POST", "/answer", &batch, n, &w, &db);
         assert_eq!(st2, "200 OK");
         let expect: Vec<u8> = records[0].iter().zip(&records[1]).map(|(a, b)| a ^ b).collect();
-        assert_eq!(ans, expect);
+        assert_eq!(&ans[..], &expect[..]);
         // out-of-range index is rejected before answer() (would otherwise panic)
         assert_eq!(
-            pir_response("POST", "/answer", &wire::encode_indices(&[99]), &records, &db).0,
+            pir_response("POST", "/answer", &wire::encode_indices(&[99]), n, &w, &db).0,
             "400 Bad Request"
         );
         // unknown route
         assert_eq!(
-            pir_response("GET", "/answer", &[], &records, &db).0,
+            pir_response("GET", "/answer", &[], n, &w, &db).0,
             "404 Not Found"
         );
     }
@@ -672,13 +682,12 @@ mod tests {
     }
 
     #[test]
-    fn http_binary_has_cors_and_length() {
-        let r = http_binary("200 OK", b"hi");
-        let s = String::from_utf8_lossy(&r);
+    fn binary_head_has_cors_and_length() {
+        let s = binary_head("200 OK", 2);
         assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(s.contains("Content-Length: 2\r\n"));
         assert!(s.contains("Access-Control-Allow-Origin: *"));
-        assert!(s.ends_with("hi"));
+        assert!(s.ends_with("\r\n\r\n"));
     }
 
     #[test]
@@ -748,7 +757,7 @@ mod tests {
         }
 
         let idx = AsacIndex::new().expect("index");
-        let reader = idx.reader();
+        let reader = idx.reader().unwrap();
         let authority = Authority::empty();
         let pir = PirCorpus::from_docs(&[]); // unused here (the stalled client never completes a request)
         let res = timeout(

@@ -62,6 +62,6 @@ fn main() -> anyhow::Result<()> {
     let authority = asac_rank::Authority::from_pages(&pages);
 
     eprintln!("answering query {query:?}...");
-    print!("{}", search_page(&index.reader(), query, 10, &authority)?);
+    print!("{}", search_page(&index.reader()?, query, 10, &authority)?);
     Ok(())
 }

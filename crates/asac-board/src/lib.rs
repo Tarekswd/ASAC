@@ -112,9 +112,9 @@ pub fn screen<B: HashMatchBackend>(filter: &ContentFilter<B>, post: &Post) -> Ve
     filter.check("board://post", post.body.as_bytes(), &format!("{}\n{}", post.title, post.body))
 }
 
-/// Most bytes the pending queue may hold; past it, submissions are refused until the operator approves or clears
-/// posts (anyone can submit over Tor, so without a cap the queue could fill the disk).
-pub const MAX_PENDING_BYTES: u64 = 50 << 20;
+/// Most posts waiting for moderation; past it, submissions are refused until the operator approves some (anyone
+/// can submit over Tor, so without a cap the queue could fill the disk: 2000 x 32 KiB = 64 MiB at most).
+pub const MAX_PENDING_POSTS: usize = 2000;
 
 /// Append-only file store: a pending queue and a published list, one JSON post per line (JSONL).
 pub struct Store {
@@ -142,15 +142,18 @@ impl Store {
         if post.title.is_empty() || post.body.is_empty() {
             return Err("empty title or body".into());
         }
-        if fs::metadata(&self.pending).map_or(0, |m| m.len()) > MAX_PENDING_BYTES {
+        if self.pending().len() >= MAX_PENDING_POSTS {
             return Err("the moderation queue is full; try again later".into());
         }
         append_line(&self.pending, post).map_err(|e| e.to_string())?;
         Ok(post.id())
     }
 
+    /// Posts waiting for moderation: the queue minus those already published. The queue file is append-only
+    /// (never rewritten), so a post submitted while the operator approves another can never be lost.
     pub fn pending(&self) -> Vec<Post> {
-        read_jsonl(&self.pending)
+        let published: std::collections::HashSet<String> = self.published().iter().map(Post::id).collect();
+        read_jsonl(&self.pending).into_iter().filter(|p| !published.contains(&p.id())).collect()
     }
 
     pub fn published(&self) -> Vec<Post> {
@@ -163,10 +166,7 @@ impl Store {
         let Some(post) = all.iter().find(|p| p.id() == id) else {
             return Ok(false);
         };
-        append_line(&self.published, post)?;
-        let kept: Vec<&Post> = all.iter().filter(|p| p.id() != id).collect();
-        let text: String = kept.iter().map(|p| serde_json::to_string(p).unwrap() + "\n").collect();
-        fs::write(&self.pending, text)?; // rewrite the queue without the approved post
+        append_line(&self.published, post)?; // that alone takes it out of pending()
         Ok(true)
     }
 }
@@ -275,9 +275,18 @@ mod tests {
         assert_eq!(store.published(), vec![good]);
         assert!(!store.approve(&id).unwrap(), "already-approved id moves nothing");
 
+        // A post submitted while another is approved survives (the queue is never rewritten).
+        let a = sign(&kp(), "bob", 3, "first", "x");
+        let b = sign(&kp(), "bob", 4, "second", "y");
+        let ida = store.submit(&a).unwrap();
+        store.submit(&b).unwrap();
+        assert!(store.approve(&ida).unwrap());
+        assert_eq!(store.pending(), vec![b.clone()]);
+
         // A full queue refuses new posts instead of growing without limit.
-        fs::write(&store.pending, vec![b' '; MAX_PENDING_BYTES as usize + 1]).unwrap();
-        assert!(store.submit(&sign(&kp(), "bob", 3, "more", "text")).is_err());
+        let line = serde_json::to_string(&b).unwrap() + "\n";
+        fs::write(&store.pending, line.repeat(MAX_PENDING_POSTS)).unwrap();
+        assert!(store.submit(&sign(&kp(), "bob", 5, "more", "text")).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -593,7 +593,12 @@ pub fn query_begin(state: &mut ClientState, i: usize) -> Option<PendingQuery> {
 
 /// Second half of a private fetch: given the server's answer to [`PendingQuery::indices`], recover record `i`
 /// and refresh the consumed hints. `y_prime` must be the server's XOR over exactly those indices.
+/// Returns an EMPTY record when `y_prime` is not exactly one record wide (a broken or hostile answer): nothing
+/// is recovered and no hint is refreshed from it, so a bad answer can never be stored in the saved hints.
 pub fn query_finish(state: &mut ClientState, pending: PendingQuery, y_prime: &[u8]) -> Vec<u8> {
+    if y_prime.len() != pending.parity.len() {
+        return Vec::new();
+    }
     // 4. Recover: X_i = parity XOR y' XOR X_r.
     let xi: Vec<u8> = pending
         .parity
@@ -645,6 +650,19 @@ pub fn logical_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_length_answer_is_rejected_and_hints_stay_restorable() {
+        let d = db(64);
+        let mut st = preprocess(&d, Params::lean(8), 7);
+        let q = query_begin(&mut st, 5).unwrap();
+        let full = Server::new(&d).answer(q.indices());
+        assert!(query_finish(&mut st, q, &full[..full.len() - 3]).is_empty());
+        assert!(ClientState::from_bytes(&st.to_bytes()).is_some(), "saved hints still load");
+        let q = query_begin(&mut st, 5).unwrap();
+        let full = Server::new(&d).answer(q.indices());
+        assert_eq!(query_finish(&mut st, q, &full), want(5, d.width), "later queries still work");
+    }
 
     #[test]
     fn fake_batch_has_one_in_range_index_per_chunk() {
