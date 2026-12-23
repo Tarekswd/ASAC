@@ -32,7 +32,7 @@ futures = "0.3"
 anyhow = "1"
 # Corpus-version log signing key (versionlog) and Laplace noise for /stats: both need OS randomness.
 ed25519-dalek = "2"
-getrandom = "0.2"
+getrandom = "0.4"
 # Surfaces arti's own bootstrap/log events (otherwise swallowed), so a stalled Tor bootstrap prints a reason.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
