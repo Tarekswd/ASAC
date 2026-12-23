@@ -18,6 +18,12 @@
 //!     for every user; the secret hint state stays in the page). The version is still re-checked over Nym.
 //!     Point the web client's endpoint at http://127.0.0.1:<listen port>.
 //!
+//!   asac-nym mirror <host:port> <cache dir>
+//!     Fill a proxy's table cache from ANY plain-HTTP copy of `/records` and `/kw/records` (a local mirror, a
+//!     friend's copy, the Tor bridge). The tables are the same for every user and the corpus version is a hash of
+//!     both, so the copy is checked before it is saved; the proxy then re-checks that version over Nym. This skips
+//!     the 20-30 minute first download over the mixnet.
+//!
 //! Callers: only the desktop app's page (`tauri://localhost`, `http(s)://tauri.localhost`) and the origins listed in
 //! `ASAC_ALLOWED_ORIGINS` (comma-separated, e.g. `http://127.0.0.1:8100` for a page served locally) may use the
 //! proxy from a browser; any other `Origin`, or a `Host` other than this port on 127.0.0.1/localhost (DNS
@@ -37,7 +43,7 @@ use std::thread;
 use std::time::Duration;
 
 use asac_mix_nym::search::{serve, CoverClient, Sent, Table, Tables};
-use asac_pir::wire;
+use asac_pir::{keyword, wire};
 use nym_sdk::mixnet::{MixnetClient, MixnetClientBuilder, Recipient, StoragePaths};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Notify;
@@ -55,6 +61,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["service", upstream, dir] => run_service(upstream, dir),
+        ["mirror", from, dir] => mirror(from, Path::new(dir)),
         ["proxy", port, services, upstream, ref rest @ ..] if rest.len() <= 2 => {
             let rate = rest.first().map_or(Ok(2.0), |r| r.parse::<f64>()).map_err(|e| format!("rate: {e}"));
             let upstream = (upstream != "-").then(|| upstream.to_string());
@@ -62,7 +69,8 @@ fn main() {
             rate.and_then(|rate| run_proxy(port, services, upstream, rate, cache))
         }
         _ => Err("usage: asac-nym service <upstream host:port> <key dir>\n       \
-                  asac-nym proxy <listen port> <service address>[,<backup>...] <upstream host:port | -> [rate=2] [cache dir]"
+                  asac-nym proxy <listen port> <service address>[,<backup>...] <upstream host:port | -> [rate=2] [cache dir]\n       \
+                  asac-nym mirror <host:port> <cache dir>"
             .into()),
     };
     if let Err(e) = r {
@@ -215,12 +223,26 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
     Ok(())
 }
 
-/// Keep `copy` equal to the service's current tables, downloading both over the mixnet when the version changes.
-/// The cached tables, if all three files are there and decode; anything else is treated as no cache.
+/// The cached tables, if all three files are there, decode, and hash to the stored version (so a cache filled
+/// from any mirror, or damaged on disk, is never served as something it is not). Anything else is no cache.
 fn load_cache(dir: &Path) -> Option<(String, Vec<u8>, Vec<u8>)> {
     let read = |f| std::fs::read(dir.join(f)).ok();
     let (v, docs, kw) = (String::from_utf8(read("version")?).ok()?, read("records.bin")?, read("kw.bin")?);
-    (wire::decode_records(&docs).is_some() && wire::decode_records(&kw).is_some()).then_some((v, docs, kw))
+    (version_of(&docs, &kw)? == v).then_some((v, docs, kw))
+}
+
+/// The corpus version two encoded tables hash to (`keyword::corpus_version`), or `None` if either does not decode.
+fn version_of(docs: &[u8], kw: &[u8]) -> Option<String> {
+    Some(keyword::corpus_version(&wire::decode_records(docs)?, &wire::decode_records(kw)?))
+}
+
+/// `mirror`: download both tables from `from` over plain HTTP, check they hash to a version, save them as a cache.
+fn mirror(from: &str, dir: &Path) -> Result<(), String> {
+    let (docs, kw) = (http_get(from, "/records")?, http_get(from, "/kw/records")?);
+    let v = version_of(&docs, &kw).ok_or("the mirror's tables do not decode")?;
+    save_cache(dir, &(v.clone(), docs, kw)).map_err(|e| format!("save: {e}"))?;
+    println!("cached tables for corpus version {v}; the proxy re-checks this version over Nym at start");
+    Ok(())
 }
 
 fn save_cache(dir: &Path, (v, docs, kw): &(String, Vec<u8>, Vec<u8>)) -> io::Result<()> {
@@ -238,9 +260,12 @@ async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathB
         // The docs table is small (~30 chunks), so downloading it doubles as the version check.
         let got = match cover.download(Table::Docs).await {
             Some((v, _)) if copy.read().unwrap().as_ref().is_some_and(|c| c.0.as_bytes() == v) => Some(None),
-            Some((v, docs)) => cover.download(Table::Keywords).await.filter(|(kv, _)| *kv == v).map(|(_, kw)| {
-                Some((String::from_utf8_lossy(&v).into_owned(), docs, kw))
-            }),
+            // The tables must hash to the version the service claims (the same check as a mirror's copy).
+            Some((v, docs)) => cover
+                .download(Table::Keywords)
+                .await
+                .filter(|(kv, kw)| *kv == v && version_of(&docs, kw).is_some_and(|h| h.as_bytes() == v))
+                .map(|(_, kw)| Some((String::from_utf8_lossy(&v).into_owned(), docs, kw))),
             None => None,
         };
         match got {
@@ -471,9 +496,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("asac-nym-cache-test-{}", std::process::id()));
         let docs = wire::encode_records(&[b"a".to_vec(), b"bc".to_vec()]);
         let kw = wire::encode_records(&[b"k".to_vec()]);
-        let entry = ("0123456789abcdef".to_string(), docs, kw);
+        let entry = (version_of(&docs, &kw).unwrap(), docs.clone(), kw.clone());
         save_cache(&dir, &entry).unwrap();
         assert_eq!(load_cache(&dir), Some(entry));
+        save_cache(&dir, &("0123456789abcdef".to_string(), docs, kw)).unwrap();
+        assert_eq!(load_cache(&dir), None, "tables that do not hash to the stored version are refused");
         std::fs::write(dir.join("kw.bin"), b"junk").unwrap();
         assert_eq!(load_cache(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();

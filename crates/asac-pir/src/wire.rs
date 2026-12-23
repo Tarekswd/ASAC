@@ -11,6 +11,17 @@
 /// Cap on indices per query (a real PIANO query sends ~sqrt(n); this bounds a malicious batch).
 pub const MAX_INDICES: usize = 1 << 16;
 
+/// Short digest of one record padded with zeros to the table's `width` (exactly what a PIR answer recovers).
+/// A client that downloaded the table keeps one per record and checks every recovered record against it, so a
+/// server cannot return a wrong record unnoticed (selective-failure / integrity), and nothing extra crosses the
+/// network: the digests come from the same public download.
+pub fn record_digest(record: &[u8], width: usize) -> [u8; 8] {
+    let mut h = blake3::Hasher::new();
+    h.update(&record[..record.len().min(width)]);
+    h.update(&vec![0u8; width.saturating_sub(record.len())]);
+    h.finalize().as_bytes()[..8].try_into().unwrap()
+}
+
 /// Encode a record set as `[n][ (len)(bytes) * n ]`.
 pub fn encode_records(records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();

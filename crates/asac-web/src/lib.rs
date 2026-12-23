@@ -14,7 +14,8 @@
 
 use asac_pir::keyword;
 use asac_pir::single_server::{
-    fake_indices, preprocess, preprocess_streaming_keyed, query_begin, query_finish, ClientState, Params, PendingQuery,
+    fake_indices, preprocess, preprocess_streaming_keyed, query_begin, query_finish_checked, ClientState,
+    Params, PendingQuery,
     Server, SingleServerDb,
 };
 use asac_pir::wire::encode_indices;
@@ -44,12 +45,20 @@ pub struct KeywordSession {
     plan: Vec<usize>,                // document indices to fetch this search, real ones first
     real: usize,
     searches: [u32; 2],              // searches since the docs / keyword hints were (re)built
+    digests: [Vec<[u8; 8]>; 2],      // per-record digests of the downloaded docs / keyword tables
+    rejected: u32,                   // answers that failed the digest check (a wrong or tampered answer)
 }
 
 // `None` query = a fake batch was sent because the hints for that record ran out (see `fake_indices`).
 enum Pending {
     Kw(Option<PendingQuery>, Option<[u8; keyword::FP_LEN]>), // fingerprint None = dummy slot
     Doc(Option<PendingQuery>, bool),                         // true = real result
+}
+
+/// Hints plus the table's per-record digests, built in one pass over a downloaded table.
+struct Built {
+    hints: ClientState,
+    digests: Vec<[u8; 8]>,
 }
 
 #[wasm_bindgen]
@@ -68,13 +77,16 @@ impl KeywordSession {
         }
         let docs = stream_hints(docs_wire, secret[..32].try_into().unwrap())?;
         let kw = stream_hints(kw_wire, secret[32..].try_into().unwrap())?;
-        Ok(Self::from_parts(docs, kw, version))
+        let mut s = Self::from_parts(docs.hints, kw.hints, version);
+        s.digests = [docs.digests, kw.digests];
+        Ok(s)
     }
 
     /// Rebuild only the document hints (when [`refresh_due`](Self::refresh_due) names "docs") from a fresh
     /// `/records` download and 32 NEW random bytes. Cheap: the document table is small; the keyword hints are kept.
     pub fn refresh_docs(&mut self, docs_wire: &[u8], secret: &[u8]) -> Result<(), String> {
-        self.docs = stream_hints(docs_wire, fresh_key(secret)?)?;
+        let b = stream_hints(docs_wire, fresh_key(secret)?)?;
+        (self.docs, self.digests[0]) = (b.hints, b.digests);
         self.pending = None;
         self.searches[0] = 0;
         Ok(())
@@ -82,7 +94,8 @@ impl KeywordSession {
 
     /// Rebuild only the keyword hints (when [`refresh_due`](Self::refresh_due) names "kw") from `/kw/records`.
     pub fn refresh_kw(&mut self, kw_wire: &[u8], secret: &[u8]) -> Result<(), String> {
-        self.kw = stream_hints(kw_wire, fresh_key(secret)?)?;
+        let b = stream_hints(kw_wire, fresh_key(secret)?)?;
+        (self.kw, self.digests[1]) = (b.hints, b.digests);
         self.pending = None;
         self.searches[1] = 0;
         Ok(())
@@ -107,20 +120,26 @@ impl KeywordSession {
     pub fn restore(saved: &[u8]) -> Result<KeywordSession, String> {
         let bad = || "corrupt saved session".to_string();
         let mut parts = split_frames(saved).ok_or_else(bad)?.into_iter();
-        let (Some(v), Some(d), Some(k), c, None) =
-            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        // Sessions saved before answer digests existed lack the last two frames: refused, so the page rebuilds.
+        let (Some(v), Some(d), Some(k), Some(c), Some(hd), Some(hk), None) = (
+            parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(),
+        ) else {
             return Err(bad());
         };
         let version = String::from_utf8(v.to_vec()).map_err(|_| bad())?;
         let docs = ClientState::from_bytes(d).ok_or_else(bad)?;
         let kw = ClientState::from_bytes(k).ok_or_else(bad)?;
         let mut s = Self::from_parts(docs, kw, version);
-        if let Some(c) = c {
-            // Search counters (absent in sessions saved before they existed: start from 0).
-            let c: [u8; 8] = c.try_into().map_err(|_| bad())?;
-            s.searches = [u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap())];
-        }
+        let c: [u8; 8] = c.try_into().map_err(|_| bad())?;
+        s.searches = [u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap())];
+        let digests = |b: &[u8], n: usize| -> Option<Vec<[u8; 8]>> {
+            let (d, rest) = b.as_chunks::<8>();
+            (rest.is_empty() && d.len() == n).then(|| d.to_vec())
+        };
+        s.digests = [
+            digests(hd, s.docs.sqrt_n().pow(2)).ok_or_else(bad)?,
+            digests(hk, s.kw.sqrt_n().pow(2)).ok_or_else(bad)?,
+        ];
         Ok(s)
     }
 
@@ -133,11 +152,19 @@ impl KeywordSession {
             &self.docs.to_bytes(),
             &self.kw.to_bytes(),
             &[self.searches[0].to_le_bytes(), self.searches[1].to_le_bytes()].concat(),
+            &self.digests[0].concat(),
+            &self.digests[1].concat(),
         ] {
             out.extend_from_slice(&(part.len() as u32).to_le_bytes());
             out.extend_from_slice(part);
         }
         out
+    }
+
+    /// How many answers so far failed the digest check: the server (or the path to it) returned a wrong record.
+    /// Each such result was dropped, not shown; the page should warn the user if this ever grows.
+    pub fn rejected_answers(&self) -> u32 {
+        self.rejected
     }
 
     /// The `/version` tag these hints were built for.
@@ -183,15 +210,11 @@ impl KeywordSession {
         let Some(Pending::Kw(p, fp)) = self.pending.take() else {
             return Err("no pending keyword fetch".to_string());
         };
-        let Some(fp) = fp else {
-            if let Some(p) = p {
-                query_finish(&mut self.kw, p, answer);
-            }
-            return Ok(());
-        };
-        // Hints ran out (fake batch) or the answer was malformed (empty record): the term is unknown, so treat it
-        // as a cut list, never used as an AND filter.
-        let bucket = p.map(|p| query_finish(&mut self.kw, p, answer)).unwrap_or_default();
+        // Every answer, dummy slots included, is checked against the download's digests.
+        let bucket = p.map(|p| self.finish_checked(1, p, answer)).unwrap_or_default();
+        let Some(fp) = fp else { return Ok(()) };
+        // Hints ran out (fake batch) or the answer was malformed or wrong (empty record): the term is unknown, so
+        // treat it as a cut list, never used as an AND filter.
         self.postings.push(if bucket.is_empty() {
             Some((Vec::new(), usize::MAX))
         } else {
@@ -263,7 +286,7 @@ impl KeywordSession {
             return Err("no pending document fetch".to_string());
         };
         let Some(p) = p else { return Ok(String::new()) }; // fake batch: this result is lost
-        let rec = query_finish(&mut self.docs, p, answer);
+        let rec = self.finish_checked(0, p, answer);
         if !real || rec.is_empty() {
             return Ok(String::new()); // dummy, or a malformed answer (this result is lost)
         }
@@ -280,6 +303,20 @@ impl KeywordSession {
 }
 
 impl KeywordSession {
+    /// Finish a fetch from table `t` (0 docs, 1 keywords), accepting the record only if it matches its digest.
+    fn finish_checked(&mut self, t: usize, p: PendingQuery, answer: &[u8]) -> Vec<u8> {
+        let digests = &self.digests[t];
+        let state = if t == 0 { &mut self.docs } else { &mut self.kw };
+        let width = answer.len();
+        let rec = query_finish_checked(state, p, answer, |i, rec| {
+            digests.get(i) == Some(&asac_pir::wire::record_digest(rec, width))
+        });
+        if rec.is_empty() && answer.len() == state.width() {
+            self.rejected += 1; // right length, wrong content: a tampered or wrong answer
+        }
+        rec
+    }
+
     fn from_parts(docs: ClientState, kw: ClientState, version: String) -> Self {
         Self {
             docs,
@@ -291,6 +328,8 @@ impl KeywordSession {
             real: 0,
             terms: Vec::new(),
             searches: [0; 2],
+            digests: [Vec::new(), Vec::new()],
+            rejected: 0,
         }
     }
 }
@@ -317,7 +356,7 @@ fn refresh_every(st: &ClientState) -> u32 {
 
 /// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
 /// each record in. No `SingleServerDb` (a padded copy of the whole table) is ever built.
-fn stream_hints(wire: &[u8], key: [u8; 32]) -> Result<ClientState, String> {
+fn stream_hints(wire: &[u8], key: [u8; 32]) -> Result<Built, String> {
     let frames = split_frames_counted(wire).ok_or_else(|| "malformed table".to_string())?;
     let n = frames.len();
     let s = (n as f64).sqrt() as usize;
@@ -325,13 +364,9 @@ fn stream_hints(wire: &[u8], key: [u8; 32]) -> Result<ClientState, String> {
         return Err("record count must be a perfect square >= 4".to_string());
     }
     let width = frames.iter().map(|f| f.len()).max().unwrap_or(0);
-    Ok(preprocess_streaming_keyed(
-        n,
-        width,
-        Params::lean(s),
-        key,
-        frames.into_iter().map(<[u8]>::to_vec),
-    ))
+    let digests = frames.iter().map(|f| asac_pir::wire::record_digest(f, width)).collect();
+    let hints = preprocess_streaming_keyed(n, width, Params::lean(s), key, frames.into_iter().map(<[u8]>::to_vec));
+    Ok(Built { hints, digests })
 }
 
 /// Split `[n][(len)(bytes) * n]` into borrowed record slices (no copies). `None` if truncated or trailing bytes.
@@ -502,6 +537,34 @@ mod tests {
         let every = refresh_every(&sess.docs);
         assert!(due_at.iter().enumerate().all(|(k, &r)| r + 1 == every * (k as u32 + 1)), "{due_at:?} every {every}");
         assert!(sess.refresh_docs(&dw, &[4u8; 31]).is_err(), "secret must be 32 bytes");
+    }
+
+    #[test]
+    fn a_tampered_answer_is_dropped_and_counted() {
+        let mut docs = table(&["Tor\thttps://t\tonion", "Pie\thttps://p\tbutter"]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[6u8; 64], String::new()).unwrap();
+        assert_eq!(search(&mut sess, "onion", &docs, &kw).0.len(), 1, "honest server: found");
+        assert_eq!(sess.rejected_answers(), 0);
+        // A server that flips one byte of every document answer: right length, wrong content.
+        let ddb = SingleServerDb::from_records(&docs);
+        let kdb = SingleServerDb::from_records(&kw);
+        for slot in 0..sess.start("onion") {
+            let b = sess.kw_begin(slot, slot, &NOISE).unwrap();
+            sess.kw_finish(&Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap())).unwrap();
+        }
+        let mut shown = 0;
+        for j in 0..sess.plan_docs(1) {
+            let b = sess.doc_begin(j, &NOISE).unwrap();
+            let mut ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
+            ans[0] ^= 1;
+            shown += usize::from(!sess.doc_finish(&ans).unwrap().is_empty());
+        }
+        assert_eq!(shown, 0, "a wrong record is never shown");
+        assert_eq!(sess.rejected_answers(), sess.fetches(), "every tampered answer is counted");
+        let back = KeywordSession::restore(&sess.export_state()).unwrap();
+        assert_eq!(back.digests, sess.digests, "digests survive a restore");
     }
 
     #[test]

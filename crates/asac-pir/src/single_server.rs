@@ -225,6 +225,11 @@ pub struct ClientState {
 }
 
 impl ClientState {
+    /// Record width (bytes) of the database these hints were built for: the length of a correct answer.
+    pub fn width(&self) -> usize {
+        self.equations.first().map_or(0, |e| e.parity.len())
+    }
+
     /// sqrt(n) of the database these hints were built for (so n = sqrt_n^2).
     pub fn sqrt_n(&self) -> usize {
         self.sqrt_n
@@ -596,6 +601,18 @@ pub fn query_begin(state: &mut ClientState, i: usize) -> Option<PendingQuery> {
 /// Returns an EMPTY record when `y_prime` is not exactly one record wide (a broken or hostile answer): nothing
 /// is recovered and no hint is refreshed from it, so a bad answer can never be stored in the saved hints.
 pub fn query_finish(state: &mut ClientState, pending: PendingQuery, y_prime: &[u8]) -> Vec<u8> {
+    query_finish_checked(state, pending, y_prime, |_, _| true)
+}
+
+/// [`query_finish`] that first asks `accept(index, record)` whether the recovered record is genuine (e.g. against a
+/// [`wire::record_digest`](crate::wire::record_digest) kept from the download). A rejected record is returned as
+/// EMPTY and refreshes no hint, so a wrong answer is neither shown nor stored.
+pub fn query_finish_checked(
+    state: &mut ClientState,
+    pending: PendingQuery,
+    y_prime: &[u8],
+    accept: impl Fn(usize, &[u8]) -> bool,
+) -> Vec<u8> {
     if y_prime.len() != pending.parity.len() {
         return Vec::new();
     }
@@ -607,6 +624,9 @@ pub fn query_finish(state: &mut ClientState, pending: PendingQuery, y_prime: &[u
         .zip(&pending.r_value)
         .map(|((&p, &y), &r)| p ^ y ^ r)
         .collect();
+    if !accept(pending.chunk * state.sqrt_n + pending.off, &xi) {
+        return Vec::new();
+    }
 
     // 5. Refresh: turn a backup (hole in this chunk) into a fresh equation that contains i, using the X_i we
     //    just learned. This keeps the pool's size and distribution rather than skewing it.
