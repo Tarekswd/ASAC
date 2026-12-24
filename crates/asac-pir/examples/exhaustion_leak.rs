@@ -19,6 +19,10 @@
 //! Cost curve: `... --example exhaustion_leak --release curve [runs] [searches]` - the fixed schedule's rebuild
 //! period (scaled from ASAC's default) against real results lost and bytes downloaded. Privacy does not depend on
 //! the period (the schedule never depends on what was searched), so the period only trades loss for bandwidth.
+//! Each period is run twice: `current` (padding lookups spend hints, as ASAC does now) and `free` (padding lookups
+//! are fake requests that spend nothing, and a record already fetched this session is served from a local cache
+//! behind a fake request). A real PIANO request is one PRF-random index per chunk, the same distribution as a fake
+//! one, so `free` keeps the wire trace identical while spending hints only on genuinely new real lookups.
 
 use asac_pir::single_server::{preprocess, query_begin, query_finish, ClientState, Params, Server, SingleServerDb};
 
@@ -103,28 +107,38 @@ fn curve(runs: usize, searches: usize) {
     let (kw, docs) = (Table::new(KW_N), Table::new(DOC_N));
     let (dk, dd) = (default_every(&kw), default_every(&docs));
     println!("cost curve: {runs} runs per user type, {searches} searches; default periods keyword {dk}, documents {dd}\n");
-    println!("{:>7} {:>11} {:>11} {:>13} {:>13} {:>16}", "scale", "kw period", "doc period", "R lost", "U lost", "MB / 100 searches");
-    for scale in [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, f64::INFINITY] {
+    println!("lost real results, repeating user R / random user U, per policy:");
+    println!("{:>7} {:>9} {:>9} {:>19} {:>19} {:>19} {:>8}", "scale", "kw per.", "doc per.", "current R / U", "free pad R / U", "pad+cache R / U", "MB/100");
+    for scale in [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0, f64::INFINITY] {
         let p = |d: usize| if scale.is_finite() { ((d as f64 * scale).round() as usize).max(1) } else { usize::MAX };
         let every = (p(dk), p(dd));
-        let (mut lost, mut real, mut bytes) = ([0usize; 2], [0usize; 2], 0.0);
+        // lost/real indexed [policy][user]: user 0 = repeating, 1 = random.
+        let (mut lost, mut real, mut bytes) = ([[0usize; 2]; 3], [[0usize; 2]; 3], 0.0);
         for r in 0..runs {
-            for (k, repeat) in [true, false].into_iter().enumerate() {
-                let o = run(&kw, &docs, repeat, true, searches, (r as u64) << 1 | u64::from(repeat), every);
-                lost[k] += o.lost;
-                real[k] += o.real;
-                bytes += o.kw_downloads as f64 * KW_BYTES + (o.downloads - o.kw_downloads) as f64 * DOC_BYTES;
+            for (f, free) in [0u8, 1, 2].into_iter().enumerate() {
+                for (k, repeat) in [true, false].into_iter().enumerate() {
+                    let o = run(&kw, &docs, repeat, true, free, searches, (r as u64) << 1 | u64::from(repeat), every);
+                    lost[f][k] += o.lost;
+                    real[f][k] += o.real;
+                    if free == 0 {
+                        bytes += o.kw_downloads as f64 * KW_BYTES + (o.downloads - o.kw_downloads) as f64 * DOC_BYTES;
+                    }
+                }
             }
         }
-        let pct = |k: usize| 100.0 * lost[k] as f64 / real[k].max(1) as f64;
+        let pct = |f: usize, k: usize| 100.0 * lost[f][k] as f64 / real[f][k].max(1) as f64;
         let show = |v: usize| if v == usize::MAX { "never".to_string() } else { v.to_string() };
         println!(
-            "{:>7} {:>11} {:>11} {:>12.2}% {:>12.2}% {:>16.2}",
+            "{:>7} {:>9} {:>9} {:>8.2}% / {:>6.2}% {:>8.2}% / {:>6.2}% {:>8.2}% / {:>6.2}% {:>8.2}",
             if scale.is_finite() { format!("{scale}x") } else { "-".into() },
             show(every.0),
             show(every.1),
-            pct(0),
-            pct(1),
+            pct(0, 0),
+            pct(0, 1),
+            pct(1, 0),
+            pct(1, 1),
+            pct(2, 0),
+            pct(2, 1),
             bytes / (2 * runs) as f64 / searches as f64 * 100.0 / 1e6
         );
     }
@@ -133,23 +147,39 @@ fn curve(runs: usize, searches: usize) {
 }
 
 /// `every`: rebuild periods (keyword, documents) in searches for the new policy; `usize::MAX` = never.
-fn run(kw: &Table, docs: &Table, repeat: bool, new_policy: bool, searches: usize, seed: u64, every: (usize, usize)) -> Outcome {
+/// `free`: 0 = padding spends hints (ASAC now), 1 = padding is fake (spends nothing), 2 = 1 + a session cache of
+/// records already recovered (a repeat is served locally behind a fake request).
+#[allow(clippy::too_many_arguments)] // a simulation knob list
+fn run(kw: &Table, docs: &Table, repeat: bool, new_policy: bool, free: u8, searches: usize, seed: u64, every: (usize, usize)) -> Outcome {
     let mut rng = Rng(seed);
     let fixed = (vec![rng.below(KW_N)], (0..REAL_RESULTS).map(|k| k * docs.s + rng.below(docs.s)).collect());
     let (mut kh, mut dh) = (kw.hints(&mut rng), docs.hints(&mut rng));
     let mut out = Outcome { downloads: 0, lost: 0, real: 0, kw_downloads: 0 };
+    let mut cache: std::collections::HashSet<(u8, usize)> = Default::default(); // records already recovered
     for n in 1..=searches {
         let (kws, ds) = plan(&mut rng, repeat, &fixed);
         if new_policy {
             for (j, &b) in kws.iter().enumerate() {
+                let real = j == 0;
+                if free > 0 && (!real || (free == 2 && cache.contains(&(0, b)))) {
+                    out.real += usize::from(real); // fake request on the wire; the record is cached or unneeded
+                    continue;
+                }
                 let ok = kw.lookup(&mut kh, b);
-                out.real += usize::from(j == 0);
-                out.lost += usize::from(j == 0 && !ok);
+                out.real += usize::from(real);
+                out.lost += usize::from(real && !ok);
+                if free == 2 && ok { cache.insert((0, b)); }
             }
             for (j, &d) in ds.iter().enumerate() {
+                let real = j < REAL_RESULTS;
+                if free > 0 && (!real || (free == 2 && cache.contains(&(1, d)))) {
+                    out.real += usize::from(real);
+                    continue;
+                }
                 let ok = docs.lookup(&mut dh, d);
-                out.real += usize::from(j < REAL_RESULTS);
-                out.lost += usize::from(j < REAL_RESULTS && !ok);
+                out.real += usize::from(real);
+                out.lost += usize::from(real && !ok);
+                if free == 2 && ok { cache.insert((1, d)); }
             }
             // Scheduled rebuilds: the same for every user, whatever they searched.
             if n % every.0 == 0 { kh = kw.hints(&mut rng); out.downloads += 1; out.kw_downloads += 1; }
@@ -201,7 +231,7 @@ fn main() {
         for r in 0..runs {
             for repeat in [true, false] {
                 let every = (default_every(&kw), default_every(&docs));
-                let o = run(&kw, &docs, repeat, new_policy, searches, (r as u64) << 1 | u64::from(repeat), every);
+                let o = run(&kw, &docs, repeat, new_policy, 0, searches, (r as u64) << 1 | u64::from(repeat), every);
                 samples.push((o.downloads, repeat));
                 sum[usize::from(!repeat)] += o.downloads;
                 if repeat {

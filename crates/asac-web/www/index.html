@@ -311,7 +311,7 @@ metadata</textarea>
     const nk = sess.start(q);
     for (let i = 0; i < nk; i++) {
       progress(i / (nk + 1));
-      const b = sess.kw_begin(i, seed(), noise()); await saveHints();
+      const b = sess.kw_begin(i, noise()); await saveHints();
       sess.kw_finish(await post("/kw/answer", b));
     }
     for (let j = 0, n = sess.plan_docs(seed()); j < n; j++) {

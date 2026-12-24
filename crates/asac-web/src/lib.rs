@@ -47,6 +47,12 @@ pub struct KeywordSession {
     searches: [u32; 2],              // searches since the docs / keyword hints were (re)built
     digests: [Vec<[u8; 8]>; 2],      // per-record digests of the downloaded docs / keyword tables
     rejected: u32,                   // answers that failed the digest check (a wrong or tampered answer)
+    // Records recovered this session, keyed (table, index): a repeated lookup is answered from here behind a fake
+    // request and spends no hint. Memory only, never exported (a saved cache would show past results to anyone
+    // with the device); cleared when the corpus version changes.
+    cache: std::collections::HashMap<(u8, usize), Vec<u8>>,
+    want: Option<(u8, usize)>, // the real lookup in flight
+    hit: Option<Vec<u8>>,      // its cached record, when served from the cache
 }
 
 // `None` query = a fake batch was sent because the hints for that record ran out (see `fake_indices`).
@@ -192,6 +198,9 @@ impl KeywordSession {
 
     /// The corpus version these hints now match (after `apply_delta` / `refresh_*` for a new version).
     pub fn set_version(&mut self, version: String) {
+        if version != self.version {
+            self.cache.clear(); // records of the old corpus
+        }
         self.version = version;
     }
 
@@ -221,21 +230,22 @@ impl KeywordSession {
         TERMS_PER_SEARCH as u32
     }
 
-    /// Index batch for keyword slot `slot` (POST it to `/kw/answer`). Slots past the query's terms fetch a random
-    /// bucket chosen from `rnd` (pass `crypto.getRandomValues`) so the fetch count never depends on the query.
-    /// `noise`: fresh random bytes (1024 is enough), used for a fake batch if the bucket's hints ran out.
-    pub fn kw_begin(&mut self, slot: u32, rnd: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
-        let n = self.kw.sqrt_n().pow(2);
-        let (bucket, fp) = match self.terms.get(slot as usize) {
-            Some(t) => {
-                let (b, fp) = keyword::locate(t, n);
-                (b, Some(fp))
-            }
-            None => (rnd as usize % n, None),
+    /// Index batch for keyword slot `slot` (POST it to `/kw/answer`). `noise`: fresh random bytes (1024 is enough).
+    ///
+    /// Free padding: a slot past the query's terms sends a FAKE request (one uniformly random index per chunk,
+    /// `fake_indices`) that spends no hint. A real PIANO request is one PRF-random index per chunk, the same
+    /// distribution, so the server sees the same thing either way while the hint budget pays only for real
+    /// lookups. A term whose bucket was already fetched this session is served from the session cache, also behind
+    /// a fake request. (The same fake request covers a real lookup whose hints ran out.)
+    pub fn kw_begin(&mut self, slot: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(term) = self.terms.get(slot as usize) else {
+            self.pending = Some(Pending::Kw(None, None));
+            (self.want, self.hit) = (None, None);
+            return batch(None, self.kw.sqrt_n(), noise);
         };
-        let p = query_begin(&mut self.kw, bucket);
-        let wire = batch(p.as_ref(), self.kw.sqrt_n(), noise)?;
-        self.pending = Some(Pending::Kw(p, fp));
+        let (bucket, fp) = keyword::locate(term, self.kw.sqrt_n().pow(2));
+        let (p, wire) = self.begin_real(1, bucket, noise)?;
+        self.pending = Some(Pending::Kw(p, Some(fp)));
         Ok(wire)
     }
 
@@ -244,9 +254,9 @@ impl KeywordSession {
         let Some(Pending::Kw(p, fp)) = self.pending.take() else {
             return Err("no pending keyword fetch".to_string());
         };
-        // Every answer, dummy slots included, is checked against the download's digests.
-        let bucket = p.map(|p| self.finish_checked(1, p, answer)).unwrap_or_default();
-        let Some(fp) = fp else { return Ok(()) };
+        let Some(fp) = fp else { return Ok(()) }; // padding: a fake request, nothing to recover
+        // Checked against the download's digests (or taken from the session cache, checked when first fetched).
+        let bucket = self.finish_real(1, p, answer);
         // Hints ran out (fake batch) or the answer was malformed or wrong (empty record): the term is unknown, so
         // treat it as a cut list, never used as an AND filter.
         self.postings.push(if bucket.is_empty() {
@@ -283,9 +293,14 @@ impl KeywordSession {
             .plan
             .get(j)
             .ok_or_else(|| "call plan_docs first".to_string())?;
-        let p = query_begin(&mut self.docs, i);
-        let wire = batch(p.as_ref(), self.docs.sqrt_n(), noise)?;
-        self.pending = Some(Pending::Doc(p, j < self.real));
+        if j >= self.real {
+            // Padding: a fake request that spends no hint (see `kw_begin`).
+            self.pending = Some(Pending::Doc(None, false));
+            (self.want, self.hit) = (None, None);
+            return batch(None, self.docs.sqrt_n(), noise);
+        }
+        let (p, wire) = self.begin_real(0, i, noise)?;
+        self.pending = Some(Pending::Doc(p, true));
         Ok(wire)
     }
 
@@ -297,16 +312,41 @@ impl KeywordSession {
         let Some(Pending::Doc(p, real)) = self.pending.take() else {
             return Err("no pending document fetch".to_string());
         };
-        let Some(p) = p else { return Ok(String::new()) }; // fake batch: this result is lost
-        let rec = self.finish_checked(0, p, answer);
-        if !real || rec.is_empty() {
-            return Ok(String::new()); // dummy, or a malformed answer (this result is lost)
+        if !real {
+            return Ok(String::new()); // padding
+        }
+        let rec = self.finish_real(0, p, answer);
+        if rec.is_empty() {
+            return Ok(String::new()); // hints ran out or the answer was wrong: this result is lost
         }
         Ok(result_line(&rec, &self.terms, &self.postings, self.docs.sqrt_n().pow(2)))
     }
 }
 
 impl KeywordSession {
+    /// Start a real lookup of record `i` in table `t` (0 docs, 1 keywords): from the session cache behind a fake
+    /// request when already recovered, else a PIANO query (a fake request if its hints ran out).
+    fn begin_real(&mut self, t: u8, i: usize, noise: &[u8]) -> Result<(Option<PendingQuery>, Vec<u8>), String> {
+        self.want = Some((t, i));
+        self.hit = self.cache.get(&(t, i)).cloned();
+        let state = if t == 0 { &mut self.docs } else { &mut self.kw };
+        let p = if self.hit.is_some() { None } else { query_begin(state, i) };
+        let wire = batch(p.as_ref(), state.sqrt_n(), noise)?;
+        Ok((p, wire))
+    }
+
+    /// Finish the real lookup started by `begin_real`: the cached record, or the checked answer (cached if good).
+    fn finish_real(&mut self, t: usize, p: Option<PendingQuery>, answer: &[u8]) -> Vec<u8> {
+        let rec = match self.hit.take() {
+            Some(rec) => rec,
+            None => p.map(|p| self.finish_checked(t, p, answer)).unwrap_or_default(),
+        };
+        if let (Some(key), false) = (self.want.take(), rec.is_empty()) {
+            self.cache.insert(key, rec.clone());
+        }
+        rec
+    }
+
     /// Finish a fetch from table `t` (0 docs, 1 keywords), accepting the record only if it matches its digest.
     fn finish_checked(&mut self, t: usize, p: PendingQuery, answer: &[u8]) -> Vec<u8> {
         let digests = &self.digests[t];
@@ -334,6 +374,9 @@ impl KeywordSession {
             searches: [0; 2],
             digests: [Vec::new(), Vec::new()],
             rejected: 0,
+            cache: Default::default(),
+            want: None,
+            hit: None,
         }
     }
 }
@@ -522,10 +565,12 @@ fn batch(p: Option<&PendingQuery>, sqrt_n: usize, noise: &[u8]) -> Result<Vec<u8
     }
 }
 
-/// Searches between refreshes of a table: half a chunk's spare hints, so a typical search pattern rarely needs a
-/// fake batch. Depends only on the table size (public).
+/// Searches between refreshes of a table: twice a chunk's spare hints. Padding spends no hints and repeats come
+/// from the session cache, so this is 4x the period used while padding spent hints, at the same loss: simulated
+/// 0.04% of real results lost for a random searcher, 0% for a repeating one, and about 4x less table download
+/// (5.9 instead of 23.6 MB per 100 searches; PIR-SECURITY O9). Depends only on the table size (public).
 fn refresh_every(st: &ClientState) -> u32 {
-    (Params::lean(st.sqrt_n()).replacements_per_chunk / 2).max(1) as u32
+    (Params::lean(st.sqrt_n()).replacements_per_chunk * 2).max(1) as u32
 }
 
 /// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
@@ -674,7 +719,7 @@ mod tests {
         );
         let mut sent = 0;
         for slot in 0..sess.start(q) {
-            let b = sess.kw_begin(slot, slot * 7919 + q.len() as u32 * 31, &NOISE)?; // page passes crypto randomness
+            let b = sess.kw_begin(slot, &NOISE)?; // the page passes crypto randomness
             let ans = Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap());
             sess.kw_finish(&ans)?;
             sent += 1;
@@ -705,7 +750,7 @@ mod tests {
         let mut sess = KeywordSession::new(&dw, &kww, &[3u8; 64], String::new()).unwrap();
         let counts: Vec<usize> = (0..200).map(|_| search(&mut sess, "onion", &docs, &kw).1).collect();
         assert!(counts.iter().all(|&c| c == counts[0]), "shape must not change when hints run out");
-        assert!(search(&mut sess, "onion", &docs, &kw).0.is_empty(), "hints are used up by now");
+        assert_eq!(search(&mut sess, "onion", &docs, &kw).0.len(), 1, "a repeated search is served from the cache");
         assert_eq!(sess.refresh_due(), "docs kw");
 
         // Refreshed when due: the schedule depends on the search count only, and results stay right.
@@ -788,6 +833,33 @@ mod tests {
     }
 
     #[test]
+    fn padding_and_repeats_spend_no_hints() {
+        let mut docs = table(&["Tor\thttps://t\tonion", "Pie\thttps://p\tbutter"]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[8u8; 64], String::new()).unwrap();
+        let state = |s: &KeywordSession| (s.docs.to_bytes(), s.kw.to_bytes());
+
+        // A term found nowhere: 1 real keyword lookup, 2 padding slots, 10 padding documents.
+        let before = state(&sess);
+        let (hits, sent) = search(&mut sess, "zebra", &docs, &kw);
+        assert!(hits.is_empty());
+        assert_eq!(state(&sess).0, before.0, "padding document requests spent no document hint");
+
+        // First real search spends hints; the identical second one is all cache + fake requests.
+        let (first, _) = search(&mut sess, "onion", &docs, &kw);
+        let after_first = state(&sess);
+        let (again, sent2) = search(&mut sess, "onion", &docs, &kw);
+        assert_eq!((first.len(), again), (1, first.clone()));
+        assert_eq!(state(&sess), after_first, "a repeated search spends no hint at all");
+        assert_eq!(sent, sent2, "same number of requests either way");
+
+        // A new corpus version empties the cache (its records may have changed).
+        sess.set_version("other".into());
+        assert!(sess.cache.is_empty());
+    }
+
+    #[test]
     fn results_are_ranked_on_the_device() {
         let mut docs = table(&[
             "Gardening\thttps://g\tone mention of onion here",
@@ -822,11 +894,13 @@ mod tests {
         let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[6u8; 64], String::new()).unwrap();
         assert_eq!(search(&mut sess, "onion", &docs, &kw).0.len(), 1, "honest server: found");
         assert_eq!(sess.rejected_answers(), 0);
-        // A server that flips one byte of every document answer: right length, wrong content.
+        // A fresh session (the first one now has the record cached), against a server that flips one byte of
+        // every document answer: right length, wrong content.
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[7u8; 64], String::new()).unwrap();
         let ddb = SingleServerDb::from_records(&docs);
         let kdb = SingleServerDb::from_records(&kw);
         for slot in 0..sess.start("onion") {
-            let b = sess.kw_begin(slot, slot, &NOISE).unwrap();
+            let b = sess.kw_begin(slot, &NOISE).unwrap();
             sess.kw_finish(&Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap())).unwrap();
         }
         let mut shown = 0;
@@ -837,7 +911,8 @@ mod tests {
             shown += usize::from(!sess.doc_finish(&ans).unwrap().is_empty());
         }
         assert_eq!(shown, 0, "a wrong record is never shown");
-        assert_eq!(sess.rejected_answers(), sess.fetches(), "every tampered answer is counted");
+        // Only real lookups recover a record to check ("onion" matches one document); padding is fake.
+        assert_eq!(sess.rejected_answers(), 1, "the tampered real answer is counted");
         let back = KeywordSession::restore(&sess.export_state()).unwrap();
         assert_eq!(back.digests, sess.digests, "digests survive a restore");
     }

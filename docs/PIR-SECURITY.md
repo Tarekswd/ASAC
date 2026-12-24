@@ -147,7 +147,35 @@ default.
   3.4 MB keyword table. (3x and 4x download alike because 120 searches hold two keyword rebuilds either way.) Cheaper
   options to test next: rebuild each table on its own period, or refresh only the hints of exhausted chunks.
 
-Only once O1-O9 are resolved and an external cryptographer has reviewed this argument does any public
+- **O10 — Free padding for hint-based PIR (2026-12-24, new; for review).** Constant-shape private search pads every
+  search to a fixed number of lookups (here 3 keyword + 10 document = 13, usually ~4 real). Padding used to spend PIANO
+  hints like real lookups, so hints ran out about 3x faster than necessary. Observation: a real PIANO request is one
+  index per chunk at PRF-random offsets (the target's chunk shows a random replacement), i.e. distributed as one
+  uniformly random index per chunk, which is exactly a fake request (`fake_indices`). So padding can be a fake request
+  that spends NO hint, and a record already recovered this session can be served from a memory-only cache behind a
+  fake request. The wire trace is unchanged (13 requests of the same shape per search, verified in the browser); the
+  hint budget pays only for genuinely new real lookups. Implemented in `asac-web` (`kw_begin`, `doc_begin`,
+  `begin_real` / `finish_real`); refresh period raised 4x.
+  **Measured** (`exhaustion_leak curve 30 240`, lost real results, repeating user R / random user U):
+
+  | Rebuild period | Padding spends hints (before) | Free padding | Free padding + cache | MB per 100 searches |
+  |---|---|---|---|---|
+  | 1x (15 / 8 searches) | 0.03% / 0.05% | 0.00% / 0.03% | 0.00% / 0.03% | 23.57 |
+  | 2x | 23.26% / 0.32% | 5.00% / 0.03% | 0.00% / 0.03% | 11.79 |
+  | **4x (new default)** | 59.92% / 14.41% | 50.20% / 0.04% | **0.00% / 0.02%** | **5.89** |
+  | 8x | 79.95% / 42.78% | 75.08% / 1.27% | 0.00% / 0.02% | 2.94 |
+
+  Same loss, about 4x less table bandwidth. Claims for review: (a) the privacy of free padding reduces to PIANO's own
+  query-uniformity property (each real request is distributed as an independent uniformly random index-per-chunk set);
+  if that property holds, fake and real requests are identically distributed; (b) the cache changes no request. Caveats:
+  serving from the cache skips client computation, a microsecond-scale timing difference between requests (part of
+  O5); the cache is not saved, so after a page reload a repeat spends hints again. **Scale caveat:** the simulated
+  cache figures flatter ASAC's tiny corpus (256 documents: a session soon holds all of them). More fundamentally, at
+  ASAC's current size PIANO's preprocessing already streams the whole 3.5 MB corpus to the client, so keeping it and
+  searching locally (trivial PIR) would be cheaper and more private than any online PIR; hint-based PIR, and this
+  step, matter when the corpus is too large to keep on the device.
+
+Only once O1-O10 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 
 ## 5b. Post-quantum status and the 2026-12-23 additions (for review)
