@@ -16,6 +16,9 @@
 //! 10 document lookups per search.
 //!
 //! Run: `cargo run -p asac-pir --example exhaustion_leak --release [runs] [searches]`
+//! Cost curve: `... --example exhaustion_leak --release curve [runs] [searches]` - the fixed schedule's rebuild
+//! period (scaled from ASAC's default) against real results lost and bytes downloaded. Privacy does not depend on
+//! the period (the schedule never depends on what was searched), so the period only trades loss for bandwidth.
 
 use asac_pir::single_server::{preprocess, query_begin, query_finish, ClientState, Params, Server, SingleServerDb};
 
@@ -84,30 +87,73 @@ struct Outcome {
     downloads: usize, // what the server can count
     lost: usize,      // real results lost to fake requests (new policy's cost)
     real: usize,
+    kw_downloads: usize,
 }
 
-fn run(kw: &Table, docs: &Table, repeat: bool, new_policy: bool, searches: usize, seed: u64) -> Outcome {
+/// ASAC's default schedule (asac-web `refresh_every`): half a chunk's spare hints, per table.
+fn default_every(t: &Table) -> usize {
+    (Params::lean(t.s).replacements_per_chunk / 2).max(1)
+}
+
+/// Table sizes on the wire, live corpus 2026-12-21 (RUN-LIVE): documents 26 628 B, keyword table 3 486 256 B.
+const DOC_BYTES: f64 = 26_628.0;
+const KW_BYTES: f64 = 3_486_256.0;
+
+fn curve(runs: usize, searches: usize) {
+    let (kw, docs) = (Table::new(KW_N), Table::new(DOC_N));
+    let (dk, dd) = (default_every(&kw), default_every(&docs));
+    println!("cost curve: {runs} runs per user type, {searches} searches; default periods keyword {dk}, documents {dd}\n");
+    println!("{:>7} {:>11} {:>11} {:>13} {:>13} {:>16}", "scale", "kw period", "doc period", "R lost", "U lost", "MB / 100 searches");
+    for scale in [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, f64::INFINITY] {
+        let p = |d: usize| if scale.is_finite() { ((d as f64 * scale).round() as usize).max(1) } else { usize::MAX };
+        let every = (p(dk), p(dd));
+        let (mut lost, mut real, mut bytes) = ([0usize; 2], [0usize; 2], 0.0);
+        for r in 0..runs {
+            for (k, repeat) in [true, false].into_iter().enumerate() {
+                let o = run(&kw, &docs, repeat, true, searches, (r as u64) << 1 | u64::from(repeat), every);
+                lost[k] += o.lost;
+                real[k] += o.real;
+                bytes += o.kw_downloads as f64 * KW_BYTES + (o.downloads - o.kw_downloads) as f64 * DOC_BYTES;
+            }
+        }
+        let pct = |k: usize| 100.0 * lost[k] as f64 / real[k].max(1) as f64;
+        let show = |v: usize| if v == usize::MAX { "never".to_string() } else { v.to_string() };
+        println!(
+            "{:>7} {:>11} {:>11} {:>12.2}% {:>12.2}% {:>16.2}",
+            if scale.is_finite() { format!("{scale}x") } else { "-".into() },
+            show(every.0),
+            show(every.1),
+            pct(0),
+            pct(1),
+            bytes / (2 * runs) as f64 / searches as f64 * 100.0 / 1e6
+        );
+    }
+    println!("\n(lost = real results replaced by same-shaped fake requests because their hints ran out before the next");
+    println!(" scheduled rebuild; the server cannot tell which. MB counts table downloads only, not lookups.)");
+}
+
+/// `every`: rebuild periods (keyword, documents) in searches for the new policy; `usize::MAX` = never.
+fn run(kw: &Table, docs: &Table, repeat: bool, new_policy: bool, searches: usize, seed: u64, every: (usize, usize)) -> Outcome {
     let mut rng = Rng(seed);
     let fixed = (vec![rng.below(KW_N)], (0..REAL_RESULTS).map(|k| k * docs.s + rng.below(docs.s)).collect());
     let (mut kh, mut dh) = (kw.hints(&mut rng), docs.hints(&mut rng));
-    let every = |t: &Table| (Params::lean(t.s).replacements_per_chunk / 2).max(1); // asac-web refresh_every
-    let mut out = Outcome { downloads: 0, lost: 0, real: 0 };
+    let mut out = Outcome { downloads: 0, lost: 0, real: 0, kw_downloads: 0 };
     for n in 1..=searches {
         let (kws, ds) = plan(&mut rng, repeat, &fixed);
         if new_policy {
             for (j, &b) in kws.iter().enumerate() {
                 let ok = kw.lookup(&mut kh, b);
-                out.real += usize::from(repeat && j == 0);
-                out.lost += usize::from(repeat && j == 0 && !ok);
+                out.real += usize::from(j == 0);
+                out.lost += usize::from(j == 0 && !ok);
             }
             for (j, &d) in ds.iter().enumerate() {
                 let ok = docs.lookup(&mut dh, d);
-                out.real += usize::from(repeat && j < REAL_RESULTS);
-                out.lost += usize::from(repeat && j < REAL_RESULTS && !ok);
+                out.real += usize::from(j < REAL_RESULTS);
+                out.lost += usize::from(j < REAL_RESULTS && !ok);
             }
             // Scheduled rebuilds: the same for every user, whatever they searched.
-            if n % every(kw) == 0 { kh = kw.hints(&mut rng); out.downloads += 1; }
-            if n % every(docs) == 0 { dh = docs.hints(&mut rng); out.downloads += 1; }
+            if n % every.0 == 0 { kh = kw.hints(&mut rng); out.downloads += 1; out.kw_downloads += 1; }
+            if n % every.1 == 0 { dh = docs.hints(&mut rng); out.downloads += 1; }
         } else {
             // Old: on a failed lookup, download that table again and redo the whole search (up to twice).
             for _attempt in 0..3 {
@@ -136,7 +182,13 @@ fn threshold_accuracy(train: &[(usize, bool)], test: &[(usize, bool)]) -> f64 {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("curve") {
+        args.next();
+        let runs = args.next().and_then(|a| a.parse().ok()).unwrap_or(40);
+        let searches = args.next().and_then(|a| a.parse().ok()).unwrap_or(120);
+        return curve(runs, searches);
+    }
     let runs: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(100);
     let searches: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(60);
     let (kw, docs) = (Table::new(KW_N), Table::new(DOC_N));
@@ -148,11 +200,14 @@ fn main() {
         let (mut lost, mut real, mut sum) = (0, 0, [0usize; 2]);
         for r in 0..runs {
             for repeat in [true, false] {
-                let o = run(&kw, &docs, repeat, new_policy, searches, (r as u64) << 1 | u64::from(repeat));
+                let every = (default_every(&kw), default_every(&docs));
+                let o = run(&kw, &docs, repeat, new_policy, searches, (r as u64) << 1 | u64::from(repeat), every);
                 samples.push((o.downloads, repeat));
                 sum[usize::from(!repeat)] += o.downloads;
-                lost += o.lost;
-                real += o.real;
+                if repeat {
+                    lost += o.lost;
+                    real += o.real;
+                }
             }
         }
         let (train, test): (Vec<_>, Vec<_>) = samples.iter().enumerate().partition(|(i, _)| i % 4 < 2);

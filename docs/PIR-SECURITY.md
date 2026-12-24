@@ -125,7 +125,27 @@ default.
   what was searched) at the cost of a few lost results and MORE downloads: 4 keyword-table rebuilds (~3.4 MB each) per
   60 searches at the current schedule. Limits of this model: the attacker here uses only download counts (the real old
   client also revealed WHERE in a search it stopped, so it leaked at least this much); dummy lookups are uniform; one
-  repeated term. Next: the trade-off curve (rebuild period vs lost results) to pick the cheapest safe schedule.
+  repeated term.
+
+  **Cost curve (`--example exhaustion_leak --release curve 40 120`):** the rebuild period, scaled from the default
+  (keyword table every 15 searches, documents every 8), against real results lost and table bytes downloaded, 40 runs
+  per user type of 120 searches. Privacy is the same at every period (the schedule never depends on the searches).
+
+  | Scale | Keyword / doc period | Repeating user: lost | Random user: lost | MB downloaded per 100 searches |
+  |---|---|---|---|---|
+  | 0.5x | 8 / 4 | 0.01% | 0.01% | 44.24 |
+  | **1x (current)** | 15 / 8 | 0.05% | 0.03% | 23.57 |
+  | 1.5x | 23 / 12 | 6.33% | 0.04% | 14.75 |
+  | 2x | 30 / 16 | 21.65% | 0.29% | 11.78 |
+  | 3x | 45 / 24 | 46.89% | 4.99% | 5.92 |
+  | 4x | 60 / 32 | 60.05% | 13.48% | 5.88 |
+  | 8x | 120 / 64 | 80.02% | 42.79% | 2.93 |
+  | never | - | 86.97% | 58.90% | 0 |
+
+  There is a sharp knee just past the current schedule: at 1.5x a repeating user already loses 6% of results. The current
+  default is the right side of the knee, but costs ~24 MB of table downloads per 100 searches, almost all of it the
+  3.4 MB keyword table. (3x and 4x download alike because 120 searches hold two keyword rebuilds either way.) Cheaper
+  options to test next: rebuild each table on its own period, or refresh only the hints of exhausted chunks.
 
 Only once O1-O9 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
