@@ -129,17 +129,84 @@ impl Tables {
     }
 }
 
+/// PIR-request bytes per fragment: a packet minus the frame length (4) and the fragment header (7).
+pub const FRAG: usize = PACKET - 4 - 7;
+/// Most fragments one PIR request may have (64 x 1013 B: a batch for sqrt(n) up to ~16 000).
+pub const MAX_FRAGS: usize = 64;
+
+/// Split a PIR request `[id][table][batch]` into packets `[id][table][idx:u8][count:u8][<= FRAG bytes]`. Every
+/// request of a table splits into the same number of fragments (the batch length is fixed by the table size), real
+/// or fake, so fragmentation reveals nothing; it lifts the one-packet limit (a 1.03 M-bucket keyword table needs a
+/// 4 068-byte batch).
+fn fragments(req: &[u8]) -> Vec<Vec<u8>> {
+    let (head, batch) = req.split_at(5);
+    let parts: Vec<&[u8]> = if batch.is_empty() { vec![&[][..]] } else { batch.chunks(FRAG).collect() };
+    let count = parts.len() as u8;
+    parts.iter().enumerate().map(|(i, p)| [head, &[i as u8, count], p].concat()).collect()
+}
+
+/// Service side: collects fragments per (sender, request id) and yields the whole request once all arrived.
+/// Untrusted input: bounded counts, bounded table of partial requests (oldest dropped), no panics.
+struct Reassembly<K> {
+    parts: HashMap<(K, u32), Partial>,
+}
+
+/// Fragments received so far for one request, and when its first one arrived.
+type Partial = (Vec<Option<Vec<u8>>>, std::time::Instant);
+
+impl<K: std::hash::Hash + Eq + Copy> Reassembly<K> {
+    fn new() -> Self {
+        Self { parts: HashMap::new() }
+    }
+
+    /// The whole request for this packet, if it completes one; cover and download requests pass through.
+    fn push(&mut self, from: K, pkt: &[u8]) -> Option<Vec<u8>> {
+        if pkt.len() < 5 || !matches!(pkt[4], 0 | 1) {
+            return Some(pkt.to_vec()); // cover (empty) or a table-download chunk request
+        }
+        let (idx, count) = (*pkt.get(5)? as usize, *pkt.get(6)? as usize);
+        if count == 0 || count > MAX_FRAGS || idx >= count {
+            return None;
+        }
+        let id = u32::from_le_bytes(pkt[..4].try_into().ok()?);
+        let data = &pkt[7..];
+        if count == 1 {
+            return Some([&pkt[..5], data].concat());
+        }
+        if self.parts.len() >= 4096 {
+            // Drop the oldest partial request (a sender that never completes cannot fill memory).
+            let oldest = self.parts.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k)?;
+            self.parts.remove(&oldest);
+        }
+        let entry = self.parts.entry((from, id)).or_insert_with(|| (vec![None; count], std::time::Instant::now()));
+        if entry.0.len() != count {
+            *entry = (vec![None; count], std::time::Instant::now()); // inconsistent count: start over
+        }
+        entry.0[idx] = Some(data.to_vec());
+        if entry.0.iter().any(Option::is_none) {
+            return None;
+        }
+        let (all, _) = self.parts.remove(&(from, id))?;
+        Some([&pkt[..5], &all.into_iter().flatten().flatten().collect::<Vec<u8>>()[..]].concat())
+    }
+}
+
 /// Run the search service on `client` until the mixnet stream ends: answer every packet that carries SURBs.
 /// Packets without SURBs are dropped (the service never asks for or uses a sender's address). `tables` may be
 /// swapped while serving (a re-crawl); each packet is answered from one consistent snapshot.
 pub async fn serve(mut client: MixnetClient, tables: Arc<RwLock<Tables>>, stats: Arc<Sent>) {
     let sender = client.split_sender();
+    let mut re = Reassembly::new();
     while let Some(msgs) = client.wait_for_messages().await {
         for m in msgs {
             stats.received.fetch_add(1, Ordering::Relaxed);
             let Some(tag) = m.sender_tag else { continue };
             let payload = unframe(&m.message).unwrap_or_default();
-            let answer = tables.read().map(|t| t.answer(&payload)).unwrap_or_default();
+            // Every packet gets one reply: the answer when it completes a request, else an empty one.
+            let answer = match re.push(tag, &payload) {
+                Some(req) => tables.read().map(|t| t.answer(&req)).unwrap_or_default(),
+                None => Vec::new(),
+            };
             let reply = frame(&answer, REPLY).unwrap_or_else(|| frame(&[], REPLY).unwrap());
             if sender.send_reply(tag, reply).await.is_ok() {
                 stats.replied.fetch_add(1, Ordering::Relaxed);
@@ -206,6 +273,16 @@ enum Pick {
 #[derive(Default)]
 struct Shaper {
     pos: usize,
+    cur: VecDeque<(Vec<u8>, Kind)>, // the remaining fragments of the request being sent
+}
+
+/// What a sent packet was, for the traffic counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Real,
+    Filler,
+    Cover,
+    Fake,
 }
 
 impl Shaper {
@@ -231,6 +308,33 @@ impl Shaper {
         }
         self.pos += 1;
         Pick::Fake(t)
+    }
+
+    /// The next packet: the next fragment of the request in progress, else a newly picked request (split into
+    /// fragments, sent over consecutive ticks). The cycle counts whole requests, so the trace stays the same.
+    fn tick(
+        &mut self,
+        shape: Option<&Shape>,
+        queues: &mut [VecDeque<Vec<u8>>; 4],
+        filler: &mut VecDeque<Vec<u8>>,
+        fake: &mut dyn FnMut(usize) -> Vec<u8>,
+    ) -> (Vec<u8>, Kind) {
+        if let Some(next) = self.cur.pop_front() {
+            return next;
+        }
+        let (req, kind) = match self.pick(shape, queues, filler) {
+            Pick::Real(r) => (r, Kind::Real),
+            Pick::Fake(t) => (fake(t), Kind::Fake),
+            Pick::Filler(f) => return (f, Kind::Filler),
+            Pick::Cover => return (Vec::new(), Kind::Cover),
+        };
+        if req.len() < 5 {
+            return (req, kind); // a fake that could not be made (no randomness): empty cover
+        }
+        let mut frs = fragments(&req).into_iter().map(|f| (f, kind));
+        let first = frs.next().expect("at least one fragment");
+        self.cur.extend(frs);
+        first
     }
 }
 
@@ -357,12 +461,7 @@ impl CoverClient {
                 // Delay drawn before looking at the queue: the schedule never depends on real traffic.
                 tokio::time::sleep(Duration::from_secs_f64(sched.next_delay())).await;
                 let shape_now = *sh.lock().unwrap();
-                let pick = shaper.pick(shape_now.as_ref(), &mut qs.lock().unwrap(), &mut fq.lock().unwrap());
-                let (payload, counter) = match pick {
-                    Pick::Real(r) => (r, &s.real),
-                    Pick::Filler(f) => (f, &s.filler),
-                    Pick::Cover => (Vec::new(), &s.cover),
-                    Pick::Fake(t) => {
+                let mut make_fake = |t: usize| {
                         let id = nid.fetch_add(1, Ordering::Relaxed);
                         // shape_now is Some here (Fake is only picked with a shape).
                         let body = shape_now.as_ref().and_then(|sh| fake_payload(id, t, sh)).unwrap_or_default();
@@ -384,10 +483,16 @@ impl CoverClient {
                                 prb2.lock().unwrap().record(got.map(|_| t0.elapsed().as_secs_f64()));
                             });
                         }
-                        (body, &s.cover)
-                    }
+                        body
                 };
-                let pkt = frame(&payload, PACKET).expect("request fits PACKET");
+                let (payload, kind) =
+                    shaper.tick(shape_now.as_ref(), &mut qs.lock().unwrap(), &mut fq.lock().unwrap(), &mut make_fake);
+                let counter = match kind {
+                    Kind::Real => &s.real,
+                    Kind::Filler => &s.filler,
+                    Kind::Cover | Kind::Fake => &s.cover,
+                };
+                let pkt = frame(&payload, PACKET).expect("a fragment fits PACKET");
                 let to = svc[cur.load(Ordering::Relaxed) % svc.len()];
                 // A send that errors or hangs means the stream (and cover) has stopped: say so and stop, so the owner
                 // can restart rather than sit silently with real requests queued behind a dead stream.
@@ -523,8 +628,8 @@ impl CoverClient {
     /// was computed on. The request rides the next free Poisson tick in place of a cover packet. `None` on
     /// timeout or a malformed reply.
     pub async fn fetch(&self, table: Table, batch: &[u8], wait: Duration) -> Option<([u8; 16], Vec<u8>)> {
-        if 5 + batch.len() + 4 > PACKET {
-            return None; // too big for one packet: queueing it would kill the send loop
+        if batch.len() > MAX_FRAGS * FRAG {
+            return None; // more fragments than the service accepts
         }
         let (payload, rx) = self.register(&[&[table as u8][..], batch].concat());
         let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
@@ -569,34 +674,65 @@ mod tests {
     // both cases) must be the same whether or not the user searches, and every real request must still go out.
     #[test]
     fn the_service_sees_the_same_traffic_whether_or_not_the_user_searches() {
-        let shape = Shape::from_counts(256, 5929).unwrap();
+        // Simple English Wikipedia sizes: a keyword request is 5 fragments, a document request 1.
+        let shape = Shape::from_counts(256, 1_032_256).unwrap();
         let real = |t: usize, id: u32| {
             let idx: Vec<usize> = (0..shape.sqrt[t]).map(|c| c * shape.sqrt[t]).collect();
             [&id.to_le_bytes()[..], &[t as u8], &wire::encode_indices(&idx)].concat()
         };
         let trace = |searches: &[usize]| {
             let (mut sh, mut q, mut f) = (Shaper::default(), <[VecDeque<Vec<u8>>; 4]>::default(), VecDeque::new());
-            let (mut seen, mut sent_real) = (Vec::new(), 0);
+            let mut fake = |t: usize| fake_payload(7, t, &shape).unwrap();
+            let (mut seen, mut real_pkts) = (Vec::new(), 0);
             for tick in 0..400 {
                 if searches.contains(&tick) {
-                    // A search as the page sends it: 3 keyword then 10 document requests.
+                    // A search as the page sends it: 3 keyword then 10 document requests, all at once.
                     for k in 0..3 { q[1].push_back(real(1, 1000 + k)); }
                     for k in 0..10 { q[0].push_back(real(0, 2000 + k)); }
                 }
-                let (t, len) = match sh.pick(Some(&shape), &mut q, &mut f) {
-                    Pick::Real(p) => { sent_real += 1; (p[4] as usize, p.len()) }
-                    Pick::Fake(t) => (t, fake_payload(7, t, &shape).unwrap().len()),
-                    other => panic!("unexpected {other:?}"),
-                };
-                seen.push((t, len));
+                let (p, kind) = sh.tick(Some(&shape), &mut q, &mut f, &mut fake);
+                real_pkts += usize::from(kind == Kind::Real);
+                // What the service sees: table, fragment index and count, and the packet length.
+                seen.push((p[4], p[5], p[6], p.len()));
             }
-            (seen, sent_real, q[0].len() + q[1].len())
+            (seen, real_pkts, q[0].len() + q[1].len())
         };
         let (idle, n0, _) = trace(&[]);
         let (busy, n1, left) = trace(&[5, 90, 91, 250]);
         assert_eq!(idle, busy, "identical observable traffic");
-        assert_eq!((n0, n1, left), (0, 52, 0), "all 4 searches (52 requests) went out within the run");
-        assert_eq!(idle[..13].iter().map(|x| x.0).collect::<Vec<_>>(), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((n0, n1, left), (0, 4 * (3 * 5 + 10), 0), "all 4 searches (100 packets) went out");
+        let first: Vec<(u8, u8, u8)> = idle[..7].iter().map(|x| (x.0, x.1, x.2)).collect();
+        assert_eq!(first, [(1, 0, 5), (1, 1, 5), (1, 2, 5), (1, 3, 5), (1, 4, 5), (1, 0, 5), (1, 1, 5)]);
+        assert!(idle.iter().all(|x| x.3 + 4 <= PACKET), "every fragment fits a packet");
+    }
+
+    #[test]
+    fn fragments_reassemble_in_any_order_and_bad_ones_are_dropped() {
+        let batch: Vec<u8> = (0..4068u32).map(|i| i as u8).collect();
+        let req = [&9u32.to_le_bytes()[..], &[1], &batch].concat();
+        let mut frs = fragments(&req);
+        assert_eq!(frs.len(), 5);
+        frs.reverse();
+        let mut re = Reassembly::new();
+        let mut got = None;
+        for f in &frs {
+            assert!(got.is_none());
+            got = re.push(42u8, f);
+        }
+        assert_eq!(got.unwrap(), req, "whole request back");
+        assert!(re.parts.is_empty());
+        // Two senders with the same request id do not mix.
+        let other = [&9u32.to_le_bytes()[..], &[1], &vec![7u8; 4068]].concat();
+        let (a, b) = (fragments(&req), fragments(&other));
+        for (x, y) in a.iter().zip(&b).take(4) { assert!(re.push(1u8, x).is_none() && re.push(2u8, y).is_none()); }
+        assert_eq!(re.push(2u8, &b[4]).unwrap(), other);
+        assert_eq!(re.push(1u8, &a[4]).unwrap(), req);
+        // Small requests, cover and downloads pass straight through; nonsense is dropped.
+        let small = [&3u32.to_le_bytes()[..], &[0], &[1, 2, 3][..]].concat();
+        assert_eq!(re.push(1u8, &fragments(&small)[0]).unwrap(), small);
+        assert_eq!(re.push(1u8, &[]).unwrap(), Vec::<u8>::new());
+        assert!(re.push(1u8, &[0, 0, 0, 0, 1, 9, 3]).is_none(), "index past count");
+        assert!(re.push(1u8, &[0, 0, 0, 0, 1, 0, 200]).is_none(), "too many fragments");
     }
 
     #[test]
@@ -740,7 +876,11 @@ mod tests {
     fn live_private_search_under_cover_traffic() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let (tables, docs, kw) = Tables::from_records(&demo());
+            // A document table of 300^2 records, so each document request is 2 fragments over the mixnet.
+            let mut docs = demo();
+            docs.resize(300 * 300, Vec::new());
+            let kw = keyword::table_from_records(&docs);
+            let tables = Tables::from_tables(&docs, &kw);
             let svc = connect_retry().await;
             let addr = *svc.nym_address();
             let svc_stats: Arc<Sent> = Arc::default();

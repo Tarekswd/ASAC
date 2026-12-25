@@ -303,6 +303,11 @@ version). At 50 documents the same rule gives 0.05% lost and 0.9 MB per 100 sear
 Found on the way: (1) streaming preprocessing tested every hint against every record (O(hints x n), hours at 1 M
 records); now one chunk at a time, same hints (`streaming_builds_identical_hints`). (2) The old rebuild rule was tuned
 on a 77-chunk table; hints last ~sqrt(n) x spare-hints-per-chunk lookups, so the period now scales with the table.
-(3) Saved hints keep every offset (sqrt(n) x 4 bytes per hint): 272 MB for the keyword table; seed-based hints as in
-PIANO would be far smaller. (4) A keyword request at this size (4 KB) no longer fits one Nym packet (1 KB): keyword
-PIR over Nym needs multi-packet requests above ~64 k buckets.
+(3) Saved hints kept every offset (sqrt(n) x 4 bytes per hint): 68.8 + 272.0 MB. **Fixed (same day):** hints now store
+their PRF id (plus one patched offset for a refreshed hint) and offsets are recomputed from the key: **22.5 + 57.7 MB**
+(11% of the 710 MB of tables), same lookup times (0.16 / 0.58 ms server, 0.11 / 0.27 ms client) and the same losses;
+peak memory 1.9 GB. Saved format `PST2`; older saved hints are rebuilt once. (4) A keyword request at this size (4 KB)
+did not fit one Nym packet (1 KB). **Fixed:** PIR requests are split into fixed 1 013-byte fragments (every request of a
+table the same count, fakes included; the cover cycle counts whole requests) and the service reassembles them per
+sender. Live over Nym with 2-fragment document requests (300^2-record table): search OK in 6.1 s, all 31 packets
+answered.

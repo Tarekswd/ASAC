@@ -172,9 +172,9 @@ Corpus: Simple English Wikipedia, `wikimedia/wikipedia` 20231101.simple (241 787
 | Records (padded square) | 242 064 | 1 032 256 |
 | Table size | 103.3 MB | 607.0 MB |
 | Preprocessing | 5.4 s | 29.3 s |
-| Saved hints (our encoding) | 68.8 MB | 272.0 MB |
+| Saved hints (seed-based) | 22.5 MB | 57.7 MB |
 | Request / answer | 1 972 / 512 B | 4 068 / 584 B |
-| Server / client time per lookup | 0.18 / 0.04 ms | 0.74 / 0.32 ms |
+| Server / client time per lookup | 0.16 / 0.11 ms | 0.58 / 0.27 ms |
 
 A search (13 lookups) sends 31.9 KB and receives 6.9 KB. Real terms resolve correctly through PIR.
 
@@ -188,13 +188,16 @@ gives 0.05% lost and 0.9 MB per 100 searches.
 **Where PIR does not pay off.** Preprocessing streams the whole table: the client downloads 710 MB at setup and again
 at every rebuild. Keeping both tables and searching locally costs the same 710 MB once per corpus version (small
 deltas after) and reveals nothing either. So for search, preprocessing PIR wins over local search **only on client
-storage** (hints instead of tables). Our hint encoding stores every offset (sqrt(n) x 4 bytes per hint), 341 MB in
-total, which is only about half the tables; seed-based hints, as in PIANO's design, would be far smaller **[check:
-size estimate]**. Below a corpus a device can store, local search is the better design; the crossover is set by device
+storage** (hints instead of tables). Storing each hint as its PRF id (plus one patched offset for refreshed hints)
+instead of its sqrt(n) offsets brought the saved state from 341 MB to 80 MB, 11% of the tables, with the same lookup
+results. Below a corpus a device can store, local search is the better design; the crossover is set by device
 storage, not bandwidth.
 
-**Transport limit.** A keyword request of 4 KB at this size exceeds a Nym packet (1 KB in ASAC's framing); requests above
-about 64 k buckets need several packets, which the cover cycle must then also shape.
+**Transport.** A keyword request of 4 KB at this size exceeds a Nym packet (1 KB in ASAC's framing). Requests are split
+into fixed-size fragments, the same count for every request of a table (fakes included), and the cover cycle counts
+whole requests, so the service's view stays independent of the user's searches (offline trace test at these sizes:
+identical with and without searches, 5 fragments per keyword request); the service reassembles per sender and answers
+once. Live over Nym with 2-fragment requests: a search in 6.1 s.
 
 ## 8. Related work
 
@@ -213,7 +216,8 @@ committed PIR (arXiv 2604.22505, 2302.01733). Full list with links: REFERENCES.m
   against it, are open (PIR-SECURITY O4).
 - Wall-clock timing of client computation (cache hits skip work) is not analysed (O5).
 - The exhaustion and padding simulations use one repeated term and uniform dummies; skewed real query logs may differ.
-- Compact (seed-based) hint storage and multi-packet requests over Nym are needed before the scale numbers favour PIR.
+- Fragmented requests multiply packets per search (here 3 x 5 + 10 = 25 at Wikipedia scale), which lengthens a search
+  at a fixed packet rate; the rate/latency trade-off at scale is not yet measured live.
 - Table-download chunks over Nym are visible as downloads (their schedule does not depend on searches).
 - All novelty statements need a full literature review.
 

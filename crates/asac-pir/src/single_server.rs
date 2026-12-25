@@ -193,18 +193,36 @@ impl Params {
     }
 }
 
+/// A hint set is stored as its PRF id, not as its sqrt(n) offsets: offsets are recomputed with the secret key when
+/// needed (`eq_offset`). A refreshed equation (from a backup) differs from its id's offsets in exactly one chunk,
+/// kept as `patch`. This cuts the saved state from sqrt(n) x 4 bytes per hint to 8-17 bytes per hint plus parity
+/// (Simple English Wikipedia keyword table: 272 MB before).
 #[derive(PartialEq, Eq)]
 struct Equation {
-    offsets: Vec<usize>,
+    id: u64,
+    patch: Option<(u32, u32)>, // (chunk, offset) that replaces the PRF offset there
     parity: Vec<u8>,
     consumed: bool,
 }
 
 #[derive(PartialEq, Eq)]
 struct Backup {
-    offsets: Vec<usize>, // entry at the hole chunk is unused
+    id: u64, // offsets from the PRF; the hole (its chunk in `backups`) is excluded
     parity_without_hole: Vec<u8>,
     consumed: bool,
+}
+
+/// Offset of equation `e` in chunk `c`.
+fn eq_offset(key: &[u8; 32], s: usize, e: &Equation, c: usize) -> usize {
+    match e.patch {
+        Some((pc, po)) if pc as usize == c => po as usize,
+        _ => offset(key, e.id, c, s),
+    }
+}
+
+/// PRF id of backup `k` with its hole in chunk `hole` (disjoint from primary ids 0..).
+fn backup_id(hole: usize, k: usize) -> u64 {
+    (1u64 << 63) | ((hole as u64) << 20) | k as u64
 }
 
 #[derive(PartialEq, Eq)]
@@ -219,6 +237,7 @@ struct Replacement {
 #[derive(PartialEq, Eq)]
 pub struct ClientState {
     sqrt_n: usize,
+    key: [u8; 32], // the secret PRF key: hint offsets are derived from it
     equations: Vec<Equation>,
     backups: Vec<Vec<Backup>>, // backups[chunk] -> backups with their hole in `chunk`
     replacements: Vec<Vec<Replacement>>,
@@ -239,13 +258,13 @@ impl ClientState {
         if index >= s * s || xor.len() != self.width() {
             return false;
         }
-        let (c, o) = (index / s, index % s);
-        for e in self.equations.iter_mut().filter(|e| e.offsets[c] == o) {
+        let (c, o, key) = (index / s, index % s, self.key);
+        for e in self.equations.iter_mut().filter(|e| eq_offset(&key, s, e, c) == o) {
             xor_into(&mut e.parity, xor);
         }
         for (hole, bs) in self.backups.iter_mut().enumerate() {
             if hole != c {
-                for b in bs.iter_mut().filter(|b| b.offsets[c] == o) {
+                for b in bs.iter_mut().filter(|b| offset(&key, b.id, c, s) == o) {
                     xor_into(&mut b.parity_without_hole, xor);
                 }
             }
@@ -267,20 +286,29 @@ impl ClientState {
     pub fn to_bytes(&self) -> Vec<u8> {
         let s = self.sqrt_n;
         let width = self.equations.first().map_or(0, |e| e.parity.len());
-        let mut out = b"PST1".to_vec();
+        let mut out = b"PST2".to_vec();
         let put = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
         put(&mut out, s);
         put(&mut out, width);
+        out.extend_from_slice(&self.key);
         put(&mut out, self.equations.len());
         for e in &self.equations {
-            e.offsets.iter().for_each(|&o| put(&mut out, o));
+            out.extend_from_slice(&e.id.to_le_bytes());
+            match e.patch {
+                Some((c, o)) => {
+                    out.push(1);
+                    put(&mut out, c as usize);
+                    put(&mut out, o as usize);
+                }
+                None => out.push(0),
+            }
             out.extend_from_slice(&e.parity);
             out.push(e.consumed as u8);
         }
         for bs in &self.backups {
             put(&mut out, bs.len());
             for b in bs {
-                b.offsets.iter().for_each(|&o| put(&mut out, o));
+                out.extend_from_slice(&b.id.to_le_bytes());
                 out.extend_from_slice(&b.parity_without_hole);
                 out.push(b.consumed as u8);
             }
@@ -319,42 +347,44 @@ impl ClientState {
                     _ => None,
                 }
             }
-            fn offsets(&mut self, s: usize) -> Option<Vec<usize>> {
-                (0..s).map(|_| self.u().filter(|&o| o < s)).collect()
+            fn u64(&mut self) -> Option<u64> {
+                Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
             }
         }
         let mut r = R(buf);
-        if r.take(4)? != b"PST1" {
-            return None;
+        if r.take(4)? != b"PST2" {
+            return None; // includes PST1 (offset-list hints): the caller rebuilds from the tables
         }
         let s = r.u()?;
         let width = r.u()?;
         if !(2..=1 << 16).contains(&s) {
             return None;
         }
+        let key: [u8; 32] = r.take(32)?.try_into().ok()?;
         let n_eq = r.u()?;
         let mut equations = Vec::new();
         for _ in 0..n_eq {
-            let offsets = r.offsets(s)?;
+            let id = r.u64()?;
+            let patch = if r.flag()? {
+                let (c, o) = (r.u()?, r.u()?);
+                if c >= s || o >= s {
+                    return None;
+                }
+                Some((c as u32, o as u32))
+            } else {
+                None
+            };
             let parity = r.take(width)?.to_vec();
-            equations.push(Equation {
-                offsets,
-                parity,
-                consumed: r.flag()?,
-            });
+            equations.push(Equation { id, patch, parity, consumed: r.flag()? });
         }
         let mut backups = Vec::with_capacity(s);
         for _ in 0..s {
             let k = r.u()?;
             let mut bs = Vec::new();
             for _ in 0..k {
-                let offsets = r.offsets(s)?;
+                let id = r.u64()?;
                 let parity_without_hole = r.take(width)?.to_vec();
-                bs.push(Backup {
-                    offsets,
-                    parity_without_hole,
-                    consumed: r.flag()?,
-                });
+                bs.push(Backup { id, parity_without_hole, consumed: r.flag()? });
             }
             backups.push(bs);
         }
@@ -378,6 +408,7 @@ impl ClientState {
         }
         Some(Self {
             sqrt_n: s,
+            key,
             equations,
             backups,
             replacements,
@@ -392,13 +423,8 @@ pub fn preprocess(db: &SingleServerDb, params: Params, master_seed: u64) -> Clie
 
     let equations = (0..params.primaries)
         .map(|k| {
-            let offsets: Vec<usize> = (0..s).map(|c| offset(&key, k as u64, c, s)).collect();
-            let indices: Vec<usize> = (0..s).map(|c| c * s + offsets[c]).collect();
-            Equation {
-                offsets,
-                parity: db.xor_at(&indices),
-                consumed: false,
-            }
+            let indices: Vec<usize> = (0..s).map(|c| c * s + offset(&key, k as u64, c, s)).collect();
+            Equation { id: k as u64, patch: None, parity: db.xor_at(&indices), consumed: false }
         })
         .collect();
 
@@ -406,19 +432,10 @@ pub fn preprocess(db: &SingleServerDb, params: Params, master_seed: u64) -> Clie
         .map(|hole| {
             (0..params.backups_per_chunk)
                 .map(|k| {
-                    let eq_id = (1u64 << 63) | ((hole as u64) << 20) | k as u64;
-                    let offsets: Vec<usize> = (0..s)
-                        .map(|c| if c == hole { 0 } else { offset(&key, eq_id, c, s) })
-                        .collect();
-                    let indices: Vec<usize> = (0..s)
-                        .filter(|&c| c != hole)
-                        .map(|c| c * s + offsets[c])
-                        .collect();
-                    Backup {
-                        offsets,
-                        parity_without_hole: db.xor_at(&indices),
-                        consumed: false,
-                    }
+                    let id = backup_id(hole, k);
+                    let indices: Vec<usize> =
+                        (0..s).filter(|&c| c != hole).map(|c| c * s + offset(&key, id, c, s)).collect();
+                    Backup { id, parity_without_hole: db.xor_at(&indices), consumed: false }
                 })
                 .collect()
         })
@@ -440,6 +457,7 @@ pub fn preprocess(db: &SingleServerDb, params: Params, master_seed: u64) -> Clie
 
     ClientState {
         sqrt_n: s,
+        key,
         equations,
         backups,
         replacements,
@@ -481,26 +499,13 @@ pub fn preprocess_streaming_keyed(
     assert!(s >= 2, "need sqrt(n) >= 2");
 
     let mut equations: Vec<Equation> = (0..params.primaries)
-        .map(|k| Equation {
-            offsets: (0..s).map(|c| offset(&key, k as u64, c, s)).collect(),
-            parity: vec![0u8; width],
-            consumed: false,
-        })
+        .map(|k| Equation { id: k as u64, patch: None, parity: vec![0u8; width], consumed: false })
         .collect();
 
     let mut backups: Vec<Vec<Backup>> = (0..s)
         .map(|hole| {
             (0..params.backups_per_chunk)
-                .map(|k| {
-                    let eq_id = (1u64 << 63) | ((hole as u64) << 20) | k as u64;
-                    Backup {
-                        offsets: (0..s)
-                            .map(|c| if c == hole { 0 } else { offset(&key, eq_id, c, s) })
-                            .collect(),
-                        parity_without_hole: vec![0u8; width],
-                        consumed: false,
-                    }
-                })
+                .map(|k| Backup { id: backup_id(hole, k), parity_without_hole: vec![0u8; width], consumed: false })
                 .collect()
         })
         .collect();
@@ -534,12 +539,12 @@ pub fn preprocess_streaming_keyed(
         }
         let c = count / s - 1;
         for eq in equations.iter_mut() {
-            xor_into(&mut eq.parity, &rows[eq.offsets[c]]);
+            xor_into(&mut eq.parity, &rows[offset(&key, eq.id, c, s)]);
         }
         for (hole, bs) in backups.iter_mut().enumerate() {
             if hole != c {
                 for b in bs.iter_mut() {
-                    xor_into(&mut b.parity_without_hole, &rows[b.offsets[c]]);
+                    xor_into(&mut b.parity_without_hole, &rows[offset(&key, b.id, c, s)]);
                 }
             }
         }
@@ -552,6 +557,7 @@ pub fn preprocess_streaming_keyed(
 
     ClientState {
         sqrt_n: s,
+        key,
         equations,
         backups,
         replacements,
@@ -595,11 +601,12 @@ pub fn query_begin(state: &mut ClientState, i: usize) -> Option<PendingQuery> {
     let off = i % s;
 
     // 1. Consume a primary equation that selects index i (`None` => the hint pool is exhausted).
+    let key = state.key;
     let pos = state
         .equations
         .iter()
-        .position(|e| !e.consumed && e.offsets[chunk] == off)?;
-    let offsets = state.equations[pos].offsets.clone();
+        .position(|e| !e.consumed && eq_offset(&key, s, e, chunk) == off)?;
+    let offsets: Vec<usize> = (0..s).map(|c| eq_offset(&key, s, &state.equations[pos], c)).collect();
     let parity = state.equations[pos].parity.clone();
     state.equations[pos].consumed = true;
 
@@ -660,16 +667,13 @@ pub fn query_finish_checked(
     // 5. Refresh: turn a backup (hole in this chunk) into a fresh equation that contains i, using the X_i we
     //    just learned. This keeps the pool's size and distribution rather than skewing it.
     if let Some(bpos) = state.backups[pending.chunk].iter().position(|b| !b.consumed) {
-        let mut new_offsets = state.backups[pending.chunk][bpos].offsets.clone();
+        let id = state.backups[pending.chunk][bpos].id;
         let base = state.backups[pending.chunk][bpos].parity_without_hole.clone();
         state.backups[pending.chunk][bpos].consumed = true;
-        new_offsets[pending.chunk] = pending.off;
         let new_parity: Vec<u8> = base.iter().zip(&xi).map(|(&a, &b)| a ^ b).collect();
-        state.equations.push(Equation {
-            offsets: new_offsets,
-            parity: new_parity,
-            consumed: false,
-        });
+        // The backup's PRF offsets everywhere except its hole, which becomes the queried offset.
+        let patch = Some((pending.chunk as u32, pending.off as u32));
+        state.equations.push(Equation { id, patch, parity: new_parity, consumed: false });
     }
 
     xi
@@ -846,6 +850,28 @@ mod tests {
     }
 
     #[test]
+    fn saved_hints_store_ids_not_offsets() {
+        let n = 64 * 64;
+        let recs: Vec<Vec<u8>> = (0..n).map(|k| (k as u32).to_le_bytes().repeat(4)).collect();
+        let db = SingleServerDb::from_records(&recs);
+        let mut st = preprocess(&db, Params::lean(64), 3);
+        for i in [5, 900, 4095] {
+            let q = query_begin(&mut st, i).unwrap();
+            let ans = Server::new(&db).answer(q.indices());
+            assert_eq!(query_finish(&mut st, q, &ans), recs[i], "record {i}");
+        }
+        let bytes = st.to_bytes();
+        let hints = st.equations.len() + st.backups.iter().map(Vec::len).sum::<usize>();
+        let old = hints * 64 * 4; // the offset lists alone in the old encoding
+        assert!(bytes.len() < old / 4, "{} bytes vs {} for offsets alone", bytes.len(), old);
+        let mut back = ClientState::from_bytes(&bytes).unwrap();
+        let q = query_begin(&mut back, 900).unwrap(); // a refreshed (patched) hint may serve this
+        let ans = Server::new(&db).answer(q.indices());
+        assert_eq!(query_finish(&mut back, q, &ans), recs[900], "after a restore");
+        assert!(ClientState::from_bytes(b"PST1").is_none(), "old saved hints are refused (rebuilt)");
+    }
+
+    #[test]
     fn query_refreshes_an_equation_containing_i() {
         let db = db(16);
         let mut state = preprocess(&db, Params::for_sqrt_n(4), 1);
@@ -857,7 +883,7 @@ mod tests {
         let refreshed = state
             .equations
             .iter()
-            .any(|e| !e.consumed && e.offsets[i / 4] == i % 4);
+            .any(|e| !e.consumed && eq_offset(&state.key, 4, e, i / 4) == i % 4);
         assert!(refreshed, "refresh must leave an equation covering i");
         assert_eq!(state.equations.len(), before + 1, "refresh adds one equation");
     }

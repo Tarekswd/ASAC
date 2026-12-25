@@ -49,7 +49,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Notify;
 
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_BODY: usize = 4096; // an index batch; a PACKET is 1 KiB, so anything bigger is junk
+const MAX_BODY: usize = 64 * 1024; // an index batch: up to MAX_FRAGS fragments of a request (search.rs)
 const FETCH_WAIT: Duration = Duration::from_secs(45); // per service; then fail over
 const RELOAD_EVERY: Duration = Duration::from_secs(60);
 /// Open browser connections served at once; more are dropped (a page cannot exhaust threads).
