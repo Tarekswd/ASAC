@@ -114,8 +114,8 @@ impl KeywordSession {
     /// nothing. Records whose hints run out earlier are fetched as fake batches (`fake_indices`) and lost for that
     /// search, instead of ending the search early, which the server could see.
     pub fn refresh_due(&self) -> String {
-        let due = |st: &ClientState, n: u32| n >= refresh_every(st);
-        match (due(&self.docs, self.searches[0]), due(&self.kw, self.searches[1])) {
+        let due = |st: &ClientState, n: u32, lookups: usize| n >= refresh_every(st, lookups);
+        match (due(&self.docs, self.searches[0], DOC_LOOKUPS), due(&self.kw, self.searches[1], KW_LOOKUPS)) {
             (true, true) => "docs kw",
             (true, false) => "docs",
             (false, true) => "kw",
@@ -571,12 +571,19 @@ fn batch(p: Option<&PendingQuery>, sqrt_n: usize, noise: &[u8]) -> Result<Vec<u8
     }
 }
 
-/// Searches between refreshes of a table: twice a chunk's spare hints. Padding spends no hints and repeats come
-/// from the session cache, so this is 4x the period used while padding spent hints, at the same loss: simulated
-/// 0.04% of real results lost for a random searcher, 0% for a repeating one, and about 4x less table download
-/// (5.9 instead of 23.6 MB per 100 searches; PIR-SECURITY O9). Depends only on the table size (public).
-fn refresh_every(st: &ClientState) -> u32 {
-    (Params::lean(st.sqrt_n()).replacements_per_chunk * 2).max(1) as u32
+/// Typical real (non-padding, non-cached) lookups per search, per table, for the rebuild schedule.
+const KW_LOOKUPS: usize = 2;
+const DOC_LOOKUPS: usize = 3;
+
+/// Searches between rebuilds of a table: until, on average, a third of each chunk's spare hints is used by
+/// `lookups` real lookups per search. Distinct lookups land uniformly over the sqrt(n) chunks (buckets by hash,
+/// documents one per chunk in turn, repeats from the session cache), so the period grows with the table: measured
+/// on Simple English Wikipedia (242 k documents, 1.03 M keyword buckets), fresh hints lasted ~4000 searches at
+/// <= 0.04% lost results, where the old rule (twice a chunk's spare hints) rebuilt every 80-88 searches and
+/// downloaded 819 MB per 100 searches (more than keeping both tables locally). Depends only on the table size.
+fn refresh_every(st: &ClientState, lookups: usize) -> u32 {
+    let s = st.sqrt_n();
+    (s * Params::lean(s).replacements_per_chunk / (3 * lookups)).max(1) as u32
 }
 
 /// Stream a `/records`-format table straight into lean PIANO hints: one pass to validate and size it, one to fold
@@ -776,7 +783,7 @@ mod tests {
                 sess.refresh_kw(&kww, &[round as u8; 32]).unwrap();
             }
         }
-        let every = refresh_every(&sess.docs);
+        let every = refresh_every(&sess.docs, DOC_LOOKUPS);
         assert!(due_at.iter().enumerate().all(|(k, &r)| r + 1 == every * (k as u32 + 1)), "{due_at:?} every {every}");
         assert!(sess.refresh_docs(&dw, &[4u8; 31]).is_err(), "secret must be 32 bytes");
     }

@@ -276,3 +276,33 @@ Two `asac-pir-httpd` demo servers (ports 8099 and 8097, standing in for two oper
 | Unit tests | tampered answers dropped and counted; delta moves a session to the new corpus; version-log forks detected; two-operator shape constant |
 
 Not run live: deltas and the version log over Tor/Nym against a real re-crawling `asac-server`.
+
+### Scale: Simple English Wikipedia (2026-12-25)
+
+`cargo run -p asac-pir --example scale --release -- docs.tsv` on the Hugging Face `wikimedia/wikipedia` dump
+`20231101.simple` (241 787 articles, 283 MB of text; converted to `title\turl\ttext` lines). Tables built as
+asac-server builds them; WSL, 16 cores, 7 GB RAM; one process, peak 2.5 GB.
+
+| | Documents | Keywords |
+|---|---|---|
+| Records (padded to a square) | 242 064 | 1 032 256 |
+| Record width | 512 B | 584 B |
+| Table download (= keeping it locally) | 103.3 MB | 607.0 MB |
+| PIANO preprocessing (after the chunk-at-a-time fix) | 5.4 s | 29.3 s |
+| Saved hint state (this implementation) | 68.8 MB | 272.0 MB |
+| Request / answer per lookup | 1 972 B / 512 B | 4 068 B / 584 B |
+| Server / client time per lookup | 0.18 ms / 0.04 ms | 0.74 ms / 0.32 ms |
+| Searches between rebuilds (new rule) | 2 186 | 7 450 |
+
+Per search (13 lookups): 31.9 KB up, 6.9 KB down. Real terms through PIR: "einstein" 255 pages, "photosynthesis" 143,
+"volcano" 255, a nonsense term none. Under the new rebuild rule (2 keyword + 3 document real lookups per search,
+uniform): 0.04-0.10% of real results lost over 12 000 searches, **12.9 MB of table downloads per 100 searches**
+(old rule: rebuild every 80-88 searches, 819 MB per 100 searches; keeping both tables locally: 710 MB once per corpus
+version). At 50 documents the same rule gives 0.05% lost and 0.9 MB per 100 searches.
+
+Found on the way: (1) streaming preprocessing tested every hint against every record (O(hints x n), hours at 1 M
+records); now one chunk at a time, same hints (`streaming_builds_identical_hints`). (2) The old rebuild rule was tuned
+on a 77-chunk table; hints last ~sqrt(n) x spare-hints-per-chunk lookups, so the period now scales with the table.
+(3) Saved hints keep every offset (sqrt(n) x 4 bytes per hint): 272 MB for the keyword table; seed-based hints as in
+PIANO would be far smaller. (4) A keyword request at this size (4 KB) no longer fits one Nym packet (1 KB): keyword
+PIR over Nym needs multi-packet requests above ~64 k buckets.

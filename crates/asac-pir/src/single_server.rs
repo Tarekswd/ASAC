@@ -519,33 +519,36 @@ pub fn preprocess_streaming_keyed(
         })
         .collect();
 
+    // One chunk (sqrt(n) records) at a time: each hint reads exactly the one record it holds in that chunk, so
+    // the work is O(hints x sqrt(n)) instead of testing every hint against every record (O(hints x n), hours for
+    // a million records).
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(s);
     let mut count = 0usize;
-    for (idx, rec) in records.enumerate() {
+    for rec in records {
         let mut row = rec;
         row.resize(width, 0);
-        let c = idx / s;
-        let o = idx % s;
+        rows.push(row);
+        count += 1;
+        if rows.len() < s {
+            continue;
+        }
+        let c = count / s - 1;
         for eq in equations.iter_mut() {
-            if eq.offsets[c] == o {
-                xor_into(&mut eq.parity, &row);
-            }
+            xor_into(&mut eq.parity, &rows[eq.offsets[c]]);
         }
         for (hole, bs) in backups.iter_mut().enumerate() {
-            if hole == c {
-                continue;
-            }
-            for b in bs.iter_mut() {
-                if b.offsets[c] == o {
-                    xor_into(&mut b.parity_without_hole, &row);
+            if hole != c {
+                for b in bs.iter_mut() {
+                    xor_into(&mut b.parity_without_hole, &rows[b.offsets[c]]);
                 }
             }
         }
-        if let Some(r) = replacements[c].iter_mut().find(|r| r.index == idx) {
-            r.value = row;
+        for r in replacements[c].iter_mut() {
+            r.value = rows[r.index - c * s].clone();
         }
-        count += 1;
+        rows.clear();
     }
-    assert_eq!(count, n, "stream must yield exactly n records");
+    assert!(count == n && rows.is_empty(), "stream must yield exactly n records");
 
     ClientState {
         sqrt_n: s,
