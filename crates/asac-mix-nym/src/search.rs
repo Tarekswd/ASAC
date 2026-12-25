@@ -167,14 +167,92 @@ impl std::fmt::Display for Sent {
     }
 }
 
+/// Search shape for PIR cover traffic: table sizes and lookups per search, as the web client sends them
+/// (asac-web: `TERMS_PER_SEARCH` = 3 keyword lookups, then `min(MAX_FETCHES = 10, sqrt(n_docs))` documents).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub sqrt: [usize; 2], // sqrt(n) of the docs (Table::Docs) and keyword (Table::Keywords) tables
+}
+
+impl Shape {
+    /// From the two tables' record counts (perfect squares, as served).
+    pub fn from_counts(n_docs: usize, n_kw: usize) -> Option<Self> {
+        let r = |n: usize| { let s = (n as f64).sqrt().round() as usize; (s >= 2 && s * s == n).then_some(s) };
+        Some(Self { sqrt: [r(n_docs)?, r(n_kw)?] })
+    }
+    fn slots(&self) -> usize {
+        3 + self.sqrt[0].min(10)
+    }
+    /// The table slot `pos` of the repeating search pattern serves: 3 keyword slots, then the document slots.
+    fn table_at(&self, pos: usize) -> usize {
+        if pos % self.slots() < 3 { Table::Keywords as usize } else { Table::Docs as usize }
+    }
+}
+
+/// What a tick sends.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    Real(Vec<u8>),   // a queued real request (or a resend, real or fake)
+    Filler(Vec<u8>), // a table-download chunk
+    Fake(usize),     // a fresh fake PIR request for this table
+    Cover,           // empty cover (only until the shape is known)
+}
+
+/// Endpoint-unobservable cover traffic: with a known shape, EVERY tick carries a PIR request, real or fake, and the
+/// table it targets follows a fixed search-shaped cycle (3 keyword slots, then the document slots), so the service
+/// itself (the party PIR hides queries from) cannot tell when, or how often, a user searches. A real request waits
+/// for the next slot of its table; a fake one (uniform index per chunk, spending no hint: PIR-SECURITY O10) fills
+/// every other slot. Download chunks take a tick without moving the cycle.
+#[derive(Default)]
+struct Shaper {
+    pos: usize,
+}
+
+impl Shaper {
+    fn pick(&mut self, shape: Option<&Shape>, queues: &mut [VecDeque<Vec<u8>>; 2], filler: &mut VecDeque<Vec<u8>>) -> Pick {
+        let Some(shape) = shape else {
+            // Shape unknown (no tables yet): real first, then a download chunk, else empty cover.
+            return match queues[1].pop_front().or_else(|| queues[0].pop_front()) {
+                Some(r) => Pick::Real(r),
+                None => filler.pop_front().map_or(Pick::Cover, Pick::Filler),
+            };
+        };
+        let t = shape.table_at(self.pos);
+        if let Some(r) = queues[t].pop_front() {
+            self.pos += 1;
+            return Pick::Real(r);
+        }
+        if let Some(f) = filler.pop_front() {
+            return Pick::Filler(f);
+        }
+        self.pos += 1;
+        Pick::Fake(t)
+    }
+}
+
+/// A fake PIR request for table `t`: the same bytes a real one has (`[id][table][index batch]`), with one uniformly
+/// random index per chunk drawn from OS randomness (a predictable fake could be told apart from a real request).
+fn fake_payload(id: u32, t: usize, shape: &Shape) -> Option<Vec<u8>> {
+    let s = shape.sqrt[t];
+    let mut noise = vec![0u8; 4 * s];
+    getrandom::getrandom(&mut noise).ok()?;
+    let idx = asac_pir::single_server::fake_indices(s, &noise)?;
+    Some([&id.to_le_bytes()[..], &[t as u8], &wire::encode_indices(&idx)].concat())
+}
+
+/// How long a fake request waits for its reply (resent every [`RESEND`] meanwhile), as the proxy's real fetches do
+/// (asac-nym `FETCH_WAIT`): a lost fake is resent exactly like a lost real request, so a resend reveals nothing.
+pub const FAKE_WAIT: Duration = Duration::from_secs(45);
+
 /// A client that keeps a constant Poisson-rate packet stream to the service and multiplexes PIR fetches onto it.
 pub struct CoverClient {
-    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>>, // real requests and resends, by table (Docs, Keywords)
+    shape: Arc<Mutex<Option<Shape>>>,
     filler: Arc<Mutex<VecDeque<Vec<u8>>>>,
     services: Arc<Vec<Recipient>>,
     current: Arc<AtomicUsize>,
     pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
-    next_id: AtomicU32,
+    next_id: Arc<AtomicU32>, // one counter for real and fake requests, so ids reveal nothing either
     pub sent: Arc<Sent>,
 }
 
@@ -185,26 +263,51 @@ impl CoverClient {
         assert!(!services.is_empty(), "at least one service");
         let services = Arc::new(services);
         let current: Arc<AtomicUsize> = Arc::default();
-        let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
+        let queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>> = Arc::default();
+        let shape: Arc<Mutex<Option<Shape>>> = Arc::default();
         let filler: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> = Arc::default();
+        let next_id = Arc::new(AtomicU32::new(1));
         let sent: Arc<Sent> = Arc::default();
         let sender: MixnetClientSender = client.split_sender();
 
-        let (q, fq, s, svc, cur) = (queue.clone(), filler.clone(), sent.clone(), services.clone(), current.clone());
+        let (qs, sh, fq, s, svc, cur) =
+            (queues.clone(), shape.clone(), filler.clone(), sent.clone(), services.clone(), current.clone());
+        let (pend, nid) = (pending.clone(), next_id.clone());
         tokio::spawn(async move {
             let mut sched = PoissonScheduler::new(rate, seed);
+            let mut shaper = Shaper::default();
             loop {
                 // Delay drawn before looking at the queue: the schedule never depends on real traffic.
                 tokio::time::sleep(Duration::from_secs_f64(sched.next_delay())).await;
-                // Real first, then a download chunk, else cover: all three are the same size on the wire.
-                let real = q.lock().unwrap().pop_front();
-                let (payload, counter) = match real {
-                    Some(r) => (r, &s.real),
-                    None => match fq.lock().unwrap().pop_front() {
-                        Some(f) => (f, &s.filler),
-                        None => (Vec::new(), &s.cover),
-                    },
+                let shape_now = *sh.lock().unwrap();
+                let pick = shaper.pick(shape_now.as_ref(), &mut qs.lock().unwrap(), &mut fq.lock().unwrap());
+                let (payload, counter) = match pick {
+                    Pick::Real(r) => (r, &s.real),
+                    Pick::Filler(f) => (f, &s.filler),
+                    Pick::Cover => (Vec::new(), &s.cover),
+                    Pick::Fake(t) => {
+                        let id = nid.fetch_add(1, Ordering::Relaxed);
+                        // shape_now is Some here (Fake is only picked with a shape).
+                        let body = shape_now.as_ref().and_then(|sh| fake_payload(id, t, sh)).unwrap_or_default();
+                        if !body.is_empty() {
+                            // Await its reply and resend it like a real request (first send is this tick).
+                            let (tx, rx) = oneshot::channel();
+                            pend.lock().unwrap().insert(id, tx);
+                            let (qs2, pend2, again) = (qs.clone(), pend.clone(), body.clone());
+                            tokio::spawn(async move {
+                                let mut first = true;
+                                let _ = wait_resending(rx, FAKE_WAIT, RESEND, || {
+                                    if !std::mem::take(&mut first) {
+                                        qs2.lock().unwrap()[t].push_back(again.clone());
+                                    }
+                                })
+                                .await;
+                                pend2.lock().unwrap().remove(&id);
+                            });
+                        }
+                        (body, &s.cover)
+                    }
                 };
                 let pkt = frame(&payload, PACKET).expect("request fits PACKET");
                 let to = svc[cur.load(Ordering::Relaxed) % svc.len()];
@@ -242,7 +345,13 @@ impl CoverClient {
             }
         });
 
-        Self { queue, filler, services, current, pending, next_id: AtomicU32::new(1), sent }
+        Self { queues, shape, filler, services, current, pending, next_id, sent }
+    }
+
+    /// Turn on endpoint-unobservable cover traffic for tables of this shape (call once the tables are known, and
+    /// again if a new corpus changes their sizes). See [`Shaper`].
+    pub fn set_shape(&self, shape: Shape) {
+        *self.shape.lock().unwrap() = Some(shape);
     }
 
     /// Switch to the next service address (call when one stops replying). Returns the new index.
@@ -331,7 +440,8 @@ impl CoverClient {
         }
         let (payload, rx) = self.register(&[&[table as u8][..], batch].concat());
         let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
-        let got = wait_resending(rx, wait, RESEND, || self.queue.lock().unwrap().push_back(payload.clone())).await;
+        let t = table as usize;
+        let got = wait_resending(rx, wait, RESEND, || self.queues.lock().unwrap()[t].push_back(payload.clone())).await;
         self.pending.lock().unwrap().remove(&id);
         let got = got?;
         Some((got.get(..16)?.try_into().ok()?, got[16..].to_vec()))
@@ -360,6 +470,50 @@ async fn wait_resending<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What the SERVICE sees per tick (the table byte and payload length of each PIR request; indices are uniform in
+    // both cases) must be the same whether or not the user searches, and every real request must still go out.
+    #[test]
+    fn the_service_sees_the_same_traffic_whether_or_not_the_user_searches() {
+        let shape = Shape::from_counts(256, 5929).unwrap();
+        let real = |t: usize, id: u32| {
+            let idx: Vec<usize> = (0..shape.sqrt[t]).map(|c| c * shape.sqrt[t]).collect();
+            [&id.to_le_bytes()[..], &[t as u8], &wire::encode_indices(&idx)].concat()
+        };
+        let trace = |searches: &[usize]| {
+            let (mut sh, mut q, mut f) = (Shaper::default(), <[VecDeque<Vec<u8>>; 2]>::default(), VecDeque::new());
+            let (mut seen, mut sent_real) = (Vec::new(), 0);
+            for tick in 0..400 {
+                if searches.contains(&tick) {
+                    // A search as the page sends it: 3 keyword then 10 document requests.
+                    for k in 0..3 { q[1].push_back(real(1, 1000 + k)); }
+                    for k in 0..10 { q[0].push_back(real(0, 2000 + k)); }
+                }
+                let (t, len) = match sh.pick(Some(&shape), &mut q, &mut f) {
+                    Pick::Real(p) => { sent_real += 1; (p[4] as usize, p.len()) }
+                    Pick::Fake(t) => (t, fake_payload(7, t, &shape).unwrap().len()),
+                    other => panic!("unexpected {other:?}"),
+                };
+                seen.push((t, len));
+            }
+            (seen, sent_real, q[0].len() + q[1].len())
+        };
+        let (idle, n0, _) = trace(&[]);
+        let (busy, n1, left) = trace(&[5, 90, 91, 250]);
+        assert_eq!(idle, busy, "identical observable traffic");
+        assert_eq!((n0, n1, left), (0, 52, 0), "all 4 searches (52 requests) went out within the run");
+        assert_eq!(idle[..13].iter().map(|x| x.0).collect::<Vec<_>>(), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fake_requests_are_valid_and_unpredictable() {
+        let shape = Shape::from_counts(256, 5929).unwrap();
+        let (a, b) = (fake_payload(1, 1, &shape).unwrap(), fake_payload(1, 1, &shape).unwrap());
+        assert_ne!(a, b, "fresh randomness each time");
+        let idx = wire::decode_indices(&a[5..], 5929).unwrap();
+        assert!(idx.iter().enumerate().all(|(c, &i)| i / 77 == c), "one index per chunk, in range");
+        assert!(Shape::from_counts(255, 5929).is_none());
+    }
 
     // A lost request is sent again every `every` until the reply arrives; with no reply it gives up at `wait`.
     #[test]
@@ -466,6 +620,7 @@ mod tests {
             tokio::spawn(serve(svc, Arc::new(RwLock::new(tables)), svc_stats.clone()));
             let cli = connect_retry().await;
             let cover = CoverClient::start(cli, vec![addr], 4.0, 0xA5AC);
+            cover.set_shape(Shape::from_counts(docs.len(), kw.len()).unwrap()); // PIR cover traffic on
 
             // Client hints, as the browser builds them from /records and /kw/records.
             let width = |t: &[Vec<u8>]| t.iter().map(Vec::len).max().unwrap();
@@ -492,8 +647,8 @@ mod tests {
 
             let (real, cov) = (cover.sent.real.load(Ordering::Relaxed), cover.sent.cover.load(Ordering::Relaxed));
             println!("private search over Nym OK in {:.1}s. client: {}; service: {}", t0.elapsed().as_secs_f64(), cover.sent, svc_stats);
-            assert_eq!(real, 2);
-            assert!(cov > 0, "real packets must be mixed into cover");
+            assert!(real >= 2, "the 2 real requests (plus any resends)");
+            assert!(cov > 0, "real packets must be mixed into fake PIR requests");
         });
     }
 }

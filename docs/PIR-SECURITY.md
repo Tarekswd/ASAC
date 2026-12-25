@@ -175,7 +175,30 @@ default.
   searching locally (trivial PIR) would be cheaper and more private than any online PIR; hint-based PIR, and this
   step, matter when the corpus is too large to keep on the device.
 
-Only once O1-O10 are resolved and an external cryptographer has reviewed this argument does any public
+- **O11 — Cover traffic the destination cannot recognise (2026-12-25, new; for review).** Mixnet cover traffic
+  (Loopix, Nym) hides activity from third parties, but in ASAC the destination is the PIR service, the very party PIR
+  hides queries from, and it could tell cover from real: cover packets were empty, real ones carried a PIR request,
+  so the service learned exactly when and how often each anonymous client searched (it links a client's packets by
+  their reply SURBs). Lost real requests were also resent byte-identical, which marked them real. Now
+  (`asac-mix-nym::search`, `Shaper`): once the table sizes are known, EVERY tick carries a PIR request: a queued real
+  one, or a fake (uniform index per chunk from OS randomness, spending no hint: O10). The table each tick targets
+  follows a fixed cycle shaped like a search (3 keyword slots, then min(10, sqrt(n_docs)) document slots); a real
+  request waits for the next slot of its table. Fakes use the same id counter, are answered by the service like any
+  request, and are resent under the same rule as real ones (every 15 s, up to 45 s), so a resend reveals nothing.
+  The service's view per tick (table, request length, uniform indices, ids, resends) is then independent of whether the
+  user searches. Tests: identical observable traffic over 400 ticks with and without 4 searches, all 52 real requests
+  delivered (`the_service_sees_the_same_traffic_whether_or_not_the_user_searches`); live over Nym: a private search in
+  5.3 s, its 2 real requests among 12 fake PIR requests, every packet answered by the service (2026-12-25).
+  Costs: the service computes one PIR answer per tick (sqrt(n) record XORs), and a real request waits up to one cycle
+  (13 ticks) for its slot. Claims for review: endpoint unobservability against the service reduces to (a) PIANO query
+  uniformity (as O10) and (b) the schedule being independent of real traffic. Not covered: table-download chunks
+  (types 2/3) are visible as downloads (their schedule is not search-dependent); timing inside the client (O5); a
+  service that drops replies on purpose and watches which requests are resent sees the same resend rule for both.
+  Related: Loopix (arXiv 1703.00536, third-party unobservability), Fuzzy Message Detection (cover the server cannot
+  distinguish, for message filtering; arXiv 2109.06576), Wally (fake queries through an anonymizer for DP; arXiv
+  2406.06761). Here the fakes are exact (not DP) because a PIR request is uniform by construction.
+
+Only once O1-O11 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 
 ## 5b. Post-quantum status and the 2026-12-23 additions (for review)

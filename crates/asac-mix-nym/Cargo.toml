@@ -32,7 +32,9 @@ asac-pir = { path = "../asac-pir" }  # P4 live search (src/search.rs); shares bl
 #      compiled on this target).
 nym-sdk = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.21-hanoi" }
 # nym-sdk is async; the MixTransport seam is sync, so this crate owns a runtime and block_on's each send.
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }  # time: timeouts + Poisson sleeps; sync: reply oneshots
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+# OS randomness for fake PIR requests in cover traffic (a predictable fake could be told from a real one).
+getrandom = "0.2"  # time: timeouts + Poisson sleeps; sync: reply oneshots
 
 [patch.crates-io]
 # Work around blocker #4: nym-client-core needs the YANKED tokio_with_wasm 0.10.1 (a wasm32-only dep). A path

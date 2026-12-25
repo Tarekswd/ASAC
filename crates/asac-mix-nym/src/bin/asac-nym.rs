@@ -42,7 +42,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use asac_mix_nym::search::{serve, CoverClient, Sent, Table, Tables};
+use asac_mix_nym::search::{serve, CoverClient, Sent, Shape, Table, Tables};
 use asac_pir::{keyword, wire};
 use nym_sdk::mixnet::{MixnetClient, MixnetClientBuilder, Recipient, StoragePaths};
 use tokio::runtime::{Handle, Runtime};
@@ -177,8 +177,9 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
     );
 
     let copy: NymCopy = Arc::new(RwLock::new(cache.as_deref().and_then(load_cache)));
-    if copy.read().unwrap().is_some() {
+    if let Some((_, docs, kw)) = copy.read().unwrap().as_ref() {
         eprintln!("tables loaded from cache");
+        shape_from(&cover, docs, kw);
     }
     let wake = Arc::new(Notify::new());
     rt.spawn(keep_tables(cover.clone(), copy.clone(), cache, wake.clone()));
@@ -221,6 +222,14 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
         });
     }
     Ok(())
+}
+
+/// Turn on PIR cover traffic (every tick a real or fake request, in a fixed search-shaped cycle) for these tables.
+fn shape_from(cover: &CoverClient, docs: &[u8], kw: &[u8]) {
+    let n = |b: &[u8]| -> Option<usize> { Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize) };
+    if let Some(shape) = n(docs).zip(n(kw)).and_then(|(d, k)| Shape::from_counts(d, k)) {
+        cover.set_shape(shape);
+    }
 }
 
 /// The cached tables, if all three files are there, decode, and hash to the stored version (so a cache filled
@@ -281,6 +290,7 @@ async fn keep_tables(cover: Arc<CoverClient>, copy: NymCopy, cache: Option<PathB
                         eprintln!("could not save the table cache: {}", e.kind());
                     }
                 }
+                shape_from(&cover, &fresh.1, &fresh.2);
                 *copy.write().unwrap() = Some(fresh);
                 failures = 0;
             }
