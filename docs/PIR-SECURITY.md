@@ -198,6 +198,18 @@ default.
   distinguish, for message filtering; arXiv 2109.06576), Wally (fake queries through an anonymizer for DP; arXiv
   2406.06761). Here the fakes are exact (not DP) because a PIR request is uniform by construction.
 
+- **Local capture and active observers (2026-12-25).** (a) The desktop app no longer uses a socket between page and
+  proxy: the page calls the app's `proxy` command (Tauri in-process messaging) and the app talks to `asac-nym` over its
+  stdin/stdout pipes (`ASAC_PIPE=1`). Before, only REAL requests crossed 127.0.0.1:8099 in plain HTTP (fakes are made
+  inside the proxy), so a loopback capture on the same machine saw exactly when the user searched. Live in the Windows
+  app: nothing listening on 8099, zero page requests to it, tables over Nym in 42 s, search "tor" 2 results. A
+  compromised device is still out of scope (memory, screen, keystrokes). (b) `/health`: the fake requests double as
+  Loopix-style probes (the service answers every request); over the last 60, the proxy reports loss and median reply
+  time and warns at >50% loss or a median over 3x the session's best and above 10 s. A passive observer cannot be
+  detected; this flags dropping or delaying, but cannot tell targeted interference from a bad network day. Live: "ok,
+  0% lost, median reply 2.6 s". Cost seen live: a 13-request search took 54 s in the app (each request waits for its
+  slot in the cover cycle, at ~2-3.5 packets/s).
+
 Only once O1-O11 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 

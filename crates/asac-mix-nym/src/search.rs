@@ -244,8 +244,58 @@ fn fake_payload(id: u32, t: usize, shape: &Shape) -> Option<Vec<u8>> {
 /// (asac-nym `FETCH_WAIT`): a lost fake is resent exactly like a lost real request, so a resend reveals nothing.
 pub const FAKE_WAIT: Duration = Duration::from_secs(45);
 
+/// Active-interference check from the fake requests (Loopix's loop messages, for free): the service answers every
+/// request, so each fake is a probe whose reply should come back. A passive observer cannot be detected; one who
+/// drops or delays this client's traffic shows up here as lost or slow replies.
+/// shortcut: a heuristic over the last [`PROBE_WINDOW`] probes; it cannot tell targeted interference from a bad
+/// network day (live 2026-12-22 saw ~80% loss network-wide), so it warns rather than acts.
+#[derive(Default)]
+pub struct Probes {
+    recent: VecDeque<Option<f64>>, // reply time in seconds, None = no reply within FAKE_WAIT
+    best: Option<f64>,             // lowest median reply time seen this session
+}
+
+/// Probes the check looks at.
+pub const PROBE_WINDOW: usize = 60;
+
+impl Probes {
+    fn record(&mut self, reply: Option<f64>) {
+        self.recent.push_back(reply);
+        if self.recent.len() > PROBE_WINDOW {
+            self.recent.pop_front();
+        }
+        if let Some(m) = self.median().filter(|_| self.recent.len() >= 20) {
+            self.best = Some(self.best.map_or(m, |b| b.min(m)));
+        }
+    }
+
+    fn median(&self) -> Option<f64> {
+        let mut t: Vec<f64> = self.recent.iter().flatten().copied().collect();
+        t.sort_by(f64::total_cmp);
+        t.get(t.len() / 2).copied()
+    }
+
+    /// `"ok: ..."`, `"warning: ..."` or `"warming up: ..."` (one line, counts only).
+    pub fn report(&self) -> String {
+        let n = self.recent.len();
+        if n < 20 {
+            return format!("warming up: {n} probe replies so far");
+        }
+        let lost = self.recent.iter().filter(|r| r.is_none()).count() as f64 / n as f64;
+        let (med, best) = (self.median().unwrap_or(f64::INFINITY), self.best.unwrap_or(f64::INFINITY));
+        let bad = lost > 0.5 || (med > 3.0 * best && med > 10.0);
+        format!(
+            "{}: last {n} probes, {:.0}% lost, median reply {med:.1} s (best this session {best:.1} s){}",
+            if bad { "warning" } else { "ok" },
+            100.0 * lost,
+            if bad { " - your traffic may be dropped or delayed on purpose, or the mixnet is struggling" } else { "" }
+        )
+    }
+}
+
 /// A client that keeps a constant Poisson-rate packet stream to the service and multiplexes PIR fetches onto it.
 pub struct CoverClient {
+    probes: Arc<Mutex<Probes>>,
     queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>>, // real requests and resends, by table (Docs, Keywords)
     shape: Arc<Mutex<Option<Shape>>>,
     filler: Arc<Mutex<VecDeque<Vec<u8>>>>,
@@ -268,12 +318,13 @@ impl CoverClient {
         let filler: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> = Arc::default();
         let next_id = Arc::new(AtomicU32::new(1));
+        let probes: Arc<Mutex<Probes>> = Arc::default();
         let sent: Arc<Sent> = Arc::default();
         let sender: MixnetClientSender = client.split_sender();
 
         let (qs, sh, fq, s, svc, cur) =
             (queues.clone(), shape.clone(), filler.clone(), sent.clone(), services.clone(), current.clone());
-        let (pend, nid) = (pending.clone(), next_id.clone());
+        let (pend, nid, prb) = (pending.clone(), next_id.clone(), probes.clone());
         tokio::spawn(async move {
             let mut sched = PoissonScheduler::new(rate, seed);
             let mut shaper = Shaper::default();
@@ -294,16 +345,17 @@ impl CoverClient {
                             // Await its reply and resend it like a real request (first send is this tick).
                             let (tx, rx) = oneshot::channel();
                             pend.lock().unwrap().insert(id, tx);
-                            let (qs2, pend2, again) = (qs.clone(), pend.clone(), body.clone());
+                            let (qs2, pend2, prb2, again) = (qs.clone(), pend.clone(), prb.clone(), body.clone());
                             tokio::spawn(async move {
-                                let mut first = true;
-                                let _ = wait_resending(rx, FAKE_WAIT, RESEND, || {
+                                let (mut first, t0) = (true, std::time::Instant::now());
+                                let got = wait_resending(rx, FAKE_WAIT, RESEND, || {
                                     if !std::mem::take(&mut first) {
                                         qs2.lock().unwrap()[t].push_back(again.clone());
                                     }
                                 })
                                 .await;
                                 pend2.lock().unwrap().remove(&id);
+                                prb2.lock().unwrap().record(got.map(|_| t0.elapsed().as_secs_f64()));
                             });
                         }
                         (body, &s.cover)
@@ -345,7 +397,12 @@ impl CoverClient {
             }
         });
 
-        Self { queues, shape, filler, services, current, pending, next_id, sent }
+        Self { probes, queues, shape, filler, services, current, pending, next_id, sent }
+    }
+
+    /// The active-interference check over the fake requests' replies (see [`Probes`]).
+    pub fn health(&self) -> String {
+        self.probes.lock().unwrap().report()
     }
 
     /// Turn on endpoint-unobservable cover traffic for tables of this shape (call once the tables are known, and
@@ -503,6 +560,20 @@ mod tests {
         assert_eq!(idle, busy, "identical observable traffic");
         assert_eq!((n0, n1, left), (0, 52, 0), "all 4 searches (52 requests) went out within the run");
         assert_eq!(idle[..13].iter().map(|x| x.0).collect::<Vec<_>>(), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn probes_warn_on_lost_or_slowed_replies() {
+        let mut p = Probes::default();
+        assert!(p.report().starts_with("warming up"));
+        for _ in 0..60 { p.record(Some(2.0)); }
+        assert!(p.report().starts_with("ok"), "{}", p.report());
+        for _ in 0..40 { p.record(None); } // replies stop coming back
+        assert!(p.report().starts_with("warning"), "{}", p.report());
+        let mut slow = Probes::default();
+        for _ in 0..60 { slow.record(Some(2.0)); }
+        for _ in 0..40 { slow.record(Some(30.0)); } // replies held back
+        assert!(slow.report().starts_with("warning"), "{}", slow.report());
     }
 
     #[test]

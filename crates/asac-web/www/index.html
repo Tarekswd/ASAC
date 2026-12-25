@@ -118,6 +118,7 @@
       </div>
       <div class="out" id="loadOut"></div>
       <div class="out" id="logOut">version log: not checked yet</div>
+      <div class="out" id="netOut">network check: not available on this endpoint</div>
       <p class="note"><b>Prototype, not audited.</b> Search is keyword-PIR over PIANO: this device turns each term into
       private index batches, the server XORs records without learning which, and results are recovered here.</p>
       <p>On first connect the document and keyword tables are streamed once into small secret hints, kept on this device
@@ -129,6 +130,10 @@
       answers cannot be checked against the tables. <b>Version log:</b> the page checks that the corpus it is served
       is the newest entry of the server's signed log, under the key it saw first, and that history was not
       rewritten; compare the head shown here with other users to spot a server showing you a different corpus.</p>
+      <p><b>Network check:</b> the Nym proxy's fake requests double as probes. If their replies stop coming back
+      or slow down sharply, someone may be dropping or delaying your traffic (or the mixnet is struggling). A passive
+      observer who only watches cannot be detected by anyone. In the desktop app the page reaches the proxy through
+      the app itself, with no network socket, so nothing on this computer can capture your requests on loopback.</p>
       <p><b>On this device:</b> the cached hints record which hints your searches used, so someone with access to this
       profile may be able to infer past searches. Forget this device when done.</p>
       <div class="row"><button class="btn danger" id="forget">Forget this device</button></div>
@@ -191,17 +196,28 @@ metadata</textarea>
   });
   // Saved after every *_begin, before the batch is sent: a closed tab must never replay a consumed hint.
   const saveHints = () => two ? Promise.resolve() : idb("readwrite", st => st.put(sess.export_state(), sep()));
-  const bytes = async path => new Uint8Array(await (await fetch(sep() + path)).arrayBuffer());
+  // Desktop app: the default endpoint is the app's own Nym proxy, reached through the app (Tauri messaging + a
+  // pipe), never through a socket. Everything else (other endpoints, plain browsers) uses fetch.
+  const APP_ENDPOINT = "http://127.0.0.1:8099";
+  const invoke = window.__TAURI__?.core?.invoke;
+  async function call(base, path, opts = {}) {
+    if (!(invoke && base === APP_ENDPOINT)) return fetch(base + path, opts);
+    const body = opts.body ? Array.from(opts.body) : [];
+    const raw = new Uint8Array(await invoke("proxy", { method: opts.method || "GET", path, body }));
+    const status = raw[0] | (raw[1] << 8), data = raw.slice(2);
+    return { ok: status >= 200 && status < 300, status, arrayBuffer: async () => data.buffer, text: async () => new TextDecoder().decode(data) };
+  }
+  const bytes = async path => new Uint8Array(await (await call(sep(), path)).arrayBuffer());
   // 409 (an answer from a newer corpus) and 503 (new tables still downloading) both mean: the index changed.
   const UPDATING = "The search index was just updated; the new tables are downloading. Try again in a few minutes.";
   const post = async (path, body, base = sep()) => {
-    const r = await fetch(base + path, { method: "POST", body });
+    const r = await call(base, path, { method: "POST", body });
     if (r.status === 409) throw new Error(UPDATING);
     if (!r.ok) throw new Error(path + " -> " + r.status);
     return new Uint8Array(await r.arrayBuffer());
   };
   const version = async (base = sep()) => {
-    const r = await fetch(base + "/version");
+    const r = await call(base, "/version");
     if (r.status === 503) throw new Error(UPDATING);
     if (!r.ok) throw new Error("/version -> " + r.status);
     return r.text();
@@ -212,7 +228,7 @@ metadata</textarea>
   async function checkLog(ver) {
     logWarning = "";
     try {
-      const [kr, lr] = await Promise.all([fetch(sep() + "/log/key"), fetch(sep() + "/log")]);
+      const [kr, lr] = await Promise.all([call(sep(), "/log/key"), call(sep(), "/log")]);
       if (!kr.ok || !lr.ok) { $("logOut").textContent = "version log: not offered by this endpoint"; return; }
       const key = (await kr.text()).trim(), log = await lr.text();
       const kKey = "asac-logkey:" + sep(), kHead = "asac-loghead:" + sep();
@@ -236,7 +252,7 @@ metadata</textarea>
     if (sep2()) {   // two-operator mode: no hints, no download; both operators must serve the same corpus
       const [v1, v2] = await Promise.all([version(), version(sep2())]);
       if (v1 !== v2) throw new Error("the two operators serve different corpora");
-      const [s1, s2] = await Promise.all([fetch(sep() + "/2pir/sizes"), fetch(sep2() + "/2pir/sizes")]);
+      const [s1, s2] = await Promise.all([call(sep(), "/2pir/sizes"), call(sep2(), "/2pir/sizes")]);
       const [a, b] = [await s1.text(), await s2.text()];
       if (!s1.ok || a !== b) throw new Error("the two operators' tables differ or two-operator mode is not offered");
       const [nd, nk] = a.split(" ").map(Number);
@@ -273,7 +289,7 @@ metadata</textarea>
   async function update(ver) {
     try {
       for (const [t, path, full] of [[0, "/records", "refresh_docs"], [1, "/kw/records", "refresh_kw"]]) {
-        const r = await fetch(sep() + path + ".delta");
+        const r = await call(sep(), path + ".delta");
         if (r.ok) sess.apply_delta(t, new Uint8Array(await r.arrayBuffer()));
         else sess[full](await bytes(path), crypto.getRandomValues(new Uint8Array(32)));
       }
@@ -438,6 +454,22 @@ metadata</textarea>
 
   // auto-connect: restores cached hints, or downloads the tables once; ?q=term searches right away
   const startQ = new URLSearchParams(location.search).get("q");
+  // Network check from the proxy's probe replies (local only; nothing leaves the device). Every 30 s.
+  let netWarning = false;
+  async function checkNet() {
+    try {
+      const r = await call(sep(), "/health");
+      if (!r.ok) { $("netOut").textContent = "network check: not available on this endpoint"; return; }
+      const t = (await r.text()).trim();
+      $("netOut").textContent = "network check: " + t;
+      const warn = t.startsWith("warning");
+      if (warn && !busy && !logWarning) status("err", "network warning - see Settings");
+      else if (!warn && netWarning && !busy && !logWarning && sess) status("ok", "private search ready");
+      netWarning = warn;
+    } catch (_) { /* endpoint down: the connection status already says so */ }
+  }
+  setInterval(checkNet, 30000); setTimeout(checkNet, 3000);
+
   doConnect().then(() => { if (startQ && sess) { $("q").value = startQ; runSearch(); } });
 </script>
 </body>

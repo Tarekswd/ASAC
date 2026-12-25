@@ -149,7 +149,8 @@ type NymCopy = Arc<RwLock<Option<(String, Vec<u8>, Vec<u8>)>>>;
 fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, cache: Option<PathBuf>) -> Result<(), String> {
     // Started by the desktop app (`ASAC_EXIT_WITH_PARENT=1`, stdin a pipe from it): exit when that pipe closes, so
     // a killed or crashed app never leaves cover traffic running. Opt-in: a service manager may give stdin /dev/null.
-    if std::env::var_os("ASAC_EXIT_WITH_PARENT").is_some() {
+    let pipe = std::env::var_os("ASAC_PIPE").is_some();
+    if std::env::var_os("ASAC_EXIT_WITH_PARENT").is_some() && !pipe {
         thread::spawn(|| {
             let _ = io::copy(&mut io::stdin(), &mut io::sink());
             eprintln!("parent app gone; exiting");
@@ -170,9 +171,11 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
         let client = connect_retry().await?;
         Ok::<_, String>(CoverClient::start(client, services, rate, seed))
     })?);
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind: {e}"))?;
-    println!(
-        "asac-nym proxy on http://127.0.0.1:{port}, {rate} packets/s, {} service address(es)",
+    // Pipe mode opens no socket at all; startup lines go to stderr so stdout carries only answers.
+    let listener = if pipe { None } else { Some(TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind: {e}"))?) };
+    eprintln!(
+        "asac-nym proxy on {}, {rate} packets/s, {} service address(es)",
+        if pipe { "the app's pipe (no socket)".to_string() } else { format!("http://127.0.0.1:{port}") },
         cover.service_count()
     );
 
@@ -205,6 +208,7 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
         }
     });
 
+    let Some(listener) = listener else { serve_pipe(cover, rt.handle().clone(), copy, wake) };
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
@@ -351,7 +355,7 @@ fn caller(req: &Head, allowed: &[String]) -> Result<Option<String>, ()> {
 }
 
 fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
-    let Ctx { cover, rt, upstream, copy, wake, allowed } = *ctx;
+    let Ctx { upstream, allowed, .. } = *ctx;
     conn.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -371,33 +375,49 @@ fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
     };
     let cors = cors.as_deref();
 
-    let table = match req.path.as_str() {
+    if req.method == "POST" && req.content_length > MAX_BODY {
+        return respond(&mut conn, cors, "413 Payload Too Large", b"");
+    }
+    let mut body = buf[end..].to_vec();
+    while req.method == "POST" && body.len() < req.content_length {
+        let n = conn.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(req.content_length);
+    match dispatch(ctx, &req.method, &req.path, &body) {
+        Some((status, out)) => respond(&mut conn, cors, status, &out),
+        None => match upstream {
+            Some(up) => relay(conn, &buf, up),
+            None => respond(&mut conn, cors, "404 Not Found", b""),
+        },
+    }
+}
+
+/// Answer one request, whatever carried it (HTTP or the desktop app's pipe). `None`: not ours; relay it to the
+/// upstream if there is one.
+fn dispatch(ctx: &Ctx, method: &str, path: &str, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    let Ctx { cover, rt, upstream, copy, wake, .. } = *ctx;
+    let table = match path {
         "/answer" => Some(Table::Docs),
         "/kw/answer" => Some(Table::Keywords),
         _ => None,
     };
-    match (req.method.as_str(), table) {
+    match (method, table) {
         ("POST", Some(table)) => {
-            if req.content_length > MAX_BODY {
-                return respond(&mut conn, cors, "413 Payload Too Large", b"");
+            if body.len() > MAX_BODY {
+                return Some(("413 Payload Too Large", Vec::new()));
             }
-            let mut body = buf[end..].to_vec();
-            while body.len() < req.content_length {
-                let n = conn.read(&mut chunk)?;
-                if n == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                body.extend_from_slice(&chunk[..n]);
-            }
-            body.truncate(req.content_length);
             // Try each service once; the same batch to a second service reveals nothing new. An answer computed on
             // a different corpus than the page's hints (the service re-crawled) would decode to garbage: skip it.
             let ours = copy.read().unwrap().as_ref().map(|c| c.0.clone());
             let mut other_version = false;
             for _ in 0..cover.service_count() {
-                if let Some((v, answer)) = rt.block_on(cover.fetch(table, &body, FETCH_WAIT)) {
+                if let Some((v, answer)) = rt.block_on(cover.fetch(table, body, FETCH_WAIT)) {
                     if ours.as_ref().is_none_or(|o| o.as_bytes() == v) {
-                        return respond(&mut conn, cors, "200 OK", &answer);
+                        return Some(("200 OK", answer));
                     }
                     other_version = true;
                 }
@@ -408,28 +428,66 @@ fn handle_conn(mut conn: TcpStream, ctx: &Ctx) -> io::Result<()> {
                 *copy.write().unwrap() = None; // /version now answers 503 (or relays) until the new tables arrive
                 wake.notify_one();
                 eprintln!("services moved to a new corpus version; downloading the new tables");
-                return respond(&mut conn, cors, "409 Conflict", b"corpus changed; tables are updating over Nym");
+                return Some(("409 Conflict", b"corpus changed; tables are updating over Nym".to_vec()));
             }
-            respond(&mut conn, cors, "504 Gateway Timeout", b"no reply over the mixnet")
+            Some(("504 Gateway Timeout", b"no reply over the mixnet".to_vec()))
         }
-        ("OPTIONS", _) => respond(&mut conn, cors, "204 No Content", b""),
-        ("GET", _) if matches!(req.path.as_str(), "/version" | "/records" | "/kw/records") => {
-            let served = copy.read().unwrap().as_ref().map(|(v, docs, kw)| match req.path.as_str() {
+        ("OPTIONS", _) => Some(("204 No Content", Vec::new())),
+        ("GET", _) if path == "/health" => Some(("200 OK", cover.health().into_bytes())),
+        ("GET", _) if matches!(path, "/version" | "/records" | "/kw/records") => {
+            let served = copy.read().unwrap().as_ref().map(|(v, docs, kw)| match path {
                 "/version" => v.as_bytes().to_vec(),
                 "/records" => docs.clone(),
                 _ => kw.clone(),
             });
             match (served, upstream) {
-                (Some(body), _) => respond(&mut conn, cors, "200 OK", &body),
-                (None, Some(up)) => relay(conn, &buf, up),
-                (None, None) => respond(&mut conn, cors, "503 Service Unavailable", b"tables still downloading over Nym"),
+                (Some(body), _) => Some(("200 OK", body)),
+                (None, Some(_)) => None, // relay until our Nym copy is complete
+                (None, None) => Some(("503 Service Unavailable", b"tables still downloading over Nym".to_vec())),
             }
         }
-        _ => match upstream {
-            Some(up) => relay(conn, &buf, up),
-            None => respond(&mut conn, cors, "404 Not Found", b""),
-        },
+        _ => None,
     }
+}
+
+/// Pipe mode (`ASAC_PIPE=1`, the desktop app): requests come as lines `<id> <METHOD> <path> <hex body>` on stdin and
+/// answers go out as `@@ASAC <id> <status code> <hex body>` lines on stdout (other stdout lines are ignored by the
+/// app). No socket is opened, so nothing local can be captured on the loopback interface. stdin closing (the app
+/// exited or was killed) ends the proxy.
+fn serve_pipe(cover: Arc<CoverClient>, rt: Handle, copy: NymCopy, wake: Arc<Notify>) -> ! {
+    let out = Arc::new(std::sync::Mutex::new(()));
+    for line in io::stdin().lines() {
+        let Ok(line) = line else { break };
+        let mut f = line.splitn(4, ' ');
+        let (Some(id), Some(method), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
+        let Some(body) = unhex(f.next().unwrap_or("")) else { continue };
+        let (id, method, path) = (id.to_string(), method.to_string(), path.to_string());
+        let (cover, rt, copy, wake, out) = (cover.clone(), rt.clone(), copy.clone(), wake.clone(), out.clone());
+        thread::spawn(move || {
+            let ctx = Ctx { cover: &cover, rt: &rt, upstream: None, copy: &copy, wake: &wake, allowed: &[] };
+            let (status, body) = dispatch(&ctx, &method, &path, &body).unwrap_or(("404 Not Found", Vec::new()));
+            let code = status.split(' ').next().unwrap_or("500");
+            let _g = out.lock().unwrap();
+            let mut so = io::stdout().lock();
+            let _ = writeln!(so, "@@ASAC {id} {code} {}", hex(&body)).and_then(|_| so.flush());
+        });
+    }
+    eprintln!("parent app gone; exiting");
+    std::process::exit(0)
+}
+
+fn hex(b: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    b.iter().flat_map(|x| [H[(x >> 4) as usize] as char, H[(x & 15) as usize] as char]).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().as_bytes();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let d = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
+    s.chunks(2).map(|p| Some(d(p[0])? << 4 | d(p[1])?)).collect()
 }
 
 /// `cors`: the caller's allowed origin, echoed so only that page can read the reply (never `*`).
@@ -514,6 +572,14 @@ mod tests {
         std::fs::write(dir.join("kw.bin"), b"junk").unwrap();
         assert_eq!(load_cache(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pipe_body_hex_round_trips() {
+        let b: Vec<u8> = (0..=255).collect();
+        assert_eq!(unhex(&hex(&b)).unwrap(), b);
+        assert!(unhex("abc").is_none() && unhex("zz").is_none());
+        assert_eq!(unhex("").unwrap(), Vec::<u8>::new());
     }
 
     #[test]
