@@ -195,13 +195,19 @@ fn run_proxy(port: &str, services: &str, upstream: Option<String>, rate: f64, ca
             .collect(),
     );
     let active = Arc::new(AtomicUsize::new(0));
-    let stats = cover.sent.clone();
+    let (stats, watch) = (cover.sent.clone(), cover.clone());
     thread::spawn(move || for tick in 1u64.. {
         thread::sleep(Duration::from_secs(5));
         if stats.dead.load(std::sync::atomic::Ordering::Relaxed) {
             // Exit rather than serve with no stream: a supervisor (the desktop app, systemd) restarts us.
             eprintln!("cover stream stopped; exiting ({stats})");
             std::process::exit(2);
+        }
+        if watch.stalled() {
+            // Sends still succeed but no reply has come back for a whole probe window: a fresh connection (new
+            // gateway) usually fixes it, and the supervisor restarts us.
+            eprintln!("no probe replies for a whole window; exiting to reconnect ({stats})");
+            std::process::exit(3);
         }
         if tick % 12 == 0 {
             eprintln!("traffic: {stats}"); // counts only

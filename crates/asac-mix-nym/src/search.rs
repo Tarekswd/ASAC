@@ -209,16 +209,20 @@ struct Shaper {
 }
 
 impl Shaper {
-    fn pick(&mut self, shape: Option<&Shape>, queues: &mut [VecDeque<Vec<u8>>; 2], filler: &mut VecDeque<Vec<u8>>) -> Pick {
+    /// `queues[t]`: new requests for table `t`; `queues[t + 2]`: resends. New requests go first: which queued item
+    /// fills a slot is invisible to the service, and resends queued ahead of them once starved real searches (live
+    /// 2026-12-25, ~40 s replies).
+    fn pick(&mut self, shape: Option<&Shape>, queues: &mut [VecDeque<Vec<u8>>; 4], filler: &mut VecDeque<Vec<u8>>) -> Pick {
         let Some(shape) = shape else {
             // Shape unknown (no tables yet): real first, then a download chunk, else empty cover.
-            return match queues[1].pop_front().or_else(|| queues[0].pop_front()) {
+            let next = [1, 0, 3, 2].into_iter().find_map(|i| queues[i].pop_front());
+            return match next {
                 Some(r) => Pick::Real(r),
                 None => filler.pop_front().map_or(Pick::Cover, Pick::Filler),
             };
         };
         let t = shape.table_at(self.pos);
-        if let Some(r) = queues[t].pop_front() {
+        if let Some(r) = queues[t].pop_front().or_else(|| queues[t + 2].pop_front()) {
             self.pos += 1;
             return Pick::Real(r);
         }
@@ -258,6 +262,16 @@ pub struct Probes {
 /// Probes the check looks at.
 pub const PROBE_WINDOW: usize = 60;
 
+/// Resend interval and give-up time for any request, real or fake (the same rule for both, so it reveals nothing),
+/// from the measured reply time: resend after max(RESEND, 2 x median), give up after 3 x median within [45 s, 150 s].
+/// With fixed 15 s resends, a gateway answering in ~40 s turned most traffic into resends (live 2026-12-25).
+fn timing(p: &Probes) -> (Duration, Duration) {
+    match p.median_reply() {
+        Some(m) => (RESEND.max(Duration::from_secs_f64(2.0 * m)), Duration::from_secs_f64((3.0 * m).clamp(45.0, 150.0))),
+        None => (RESEND, FAKE_WAIT),
+    }
+}
+
 impl Probes {
     fn record(&mut self, reply: Option<f64>) {
         self.recent.push_back(reply);
@@ -269,10 +283,21 @@ impl Probes {
         }
     }
 
+    /// Median reply time once at least 10 replies came back.
+    fn median_reply(&self) -> Option<f64> {
+        (self.recent.iter().flatten().count() >= 10).then(|| self.median()).flatten()
+    }
+
     fn median(&self) -> Option<f64> {
         let mut t: Vec<f64> = self.recent.iter().flatten().copied().collect();
         t.sort_by(f64::total_cmp);
         t.get(t.len() / 2).copied()
+    }
+
+    /// True when every one of the last [`PROBE_WINDOW`] probes went unanswered: this client's stream receives
+    /// nothing any more (seen live 2026-12-25: sends kept succeeding while no reply arrived), so it should reconnect.
+    pub fn stalled(&self) -> bool {
+        self.recent.len() == PROBE_WINDOW && self.recent.iter().all(Option::is_none)
     }
 
     /// `"ok: ..."`, `"warning: ..."` or `"warming up: ..."` (one line, counts only).
@@ -296,7 +321,7 @@ impl Probes {
 /// A client that keeps a constant Poisson-rate packet stream to the service and multiplexes PIR fetches onto it.
 pub struct CoverClient {
     probes: Arc<Mutex<Probes>>,
-    queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>>, // real requests and resends, by table (Docs, Keywords)
+    queues: Arc<Mutex<[VecDeque<Vec<u8>>; 4]>>, // new requests by table (Docs, Keywords), then their resends
     shape: Arc<Mutex<Option<Shape>>>,
     filler: Arc<Mutex<VecDeque<Vec<u8>>>>,
     services: Arc<Vec<Recipient>>,
@@ -313,7 +338,7 @@ impl CoverClient {
         assert!(!services.is_empty(), "at least one service");
         let services = Arc::new(services);
         let current: Arc<AtomicUsize> = Arc::default();
-        let queues: Arc<Mutex<[VecDeque<Vec<u8>>; 2]>> = Arc::default();
+        let queues: Arc<Mutex<[VecDeque<Vec<u8>>; 4]>> = Arc::default();
         let shape: Arc<Mutex<Option<Shape>>> = Arc::default();
         let filler: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::default();
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> = Arc::default();
@@ -348,9 +373,10 @@ impl CoverClient {
                             let (qs2, pend2, prb2, again) = (qs.clone(), pend.clone(), prb.clone(), body.clone());
                             tokio::spawn(async move {
                                 let (mut first, t0) = (true, std::time::Instant::now());
-                                let got = wait_resending(rx, FAKE_WAIT, RESEND, || {
+                                let (every, wait) = timing(&prb2.lock().unwrap());
+                                let got = wait_resending(rx, wait, every, || {
                                     if !std::mem::take(&mut first) {
-                                        qs2.lock().unwrap()[t].push_back(again.clone());
+                                        qs2.lock().unwrap()[t + 2].push_back(again.clone());
                                     }
                                 })
                                 .await;
@@ -403,6 +429,11 @@ impl CoverClient {
     /// The active-interference check over the fake requests' replies (see [`Probes`]).
     pub fn health(&self) -> String {
         self.probes.lock().unwrap().report()
+    }
+
+    /// See [`Probes::stalled`].
+    pub fn stalled(&self) -> bool {
+        self.probes.lock().unwrap().stalled()
     }
 
     /// Turn on endpoint-unobservable cover traffic for tables of this shape (call once the tables are known, and
@@ -498,7 +529,13 @@ impl CoverClient {
         let (payload, rx) = self.register(&[&[table as u8][..], batch].concat());
         let id = u32::from_le_bytes(payload[..4].try_into().unwrap());
         let t = table as usize;
-        let got = wait_resending(rx, wait, RESEND, || self.queues.lock().unwrap()[t].push_back(payload.clone())).await;
+        let (every, adaptive) = timing(&self.probes.lock().unwrap());
+        let mut first = true;
+        let got = wait_resending(rx, wait.max(adaptive), every, || {
+            let q = if std::mem::take(&mut first) { t } else { t + 2 };
+            self.queues.lock().unwrap()[q].push_back(payload.clone());
+        })
+        .await;
         self.pending.lock().unwrap().remove(&id);
         let got = got?;
         Some((got.get(..16)?.try_into().ok()?, got[16..].to_vec()))
@@ -538,7 +575,7 @@ mod tests {
             [&id.to_le_bytes()[..], &[t as u8], &wire::encode_indices(&idx)].concat()
         };
         let trace = |searches: &[usize]| {
-            let (mut sh, mut q, mut f) = (Shaper::default(), <[VecDeque<Vec<u8>>; 2]>::default(), VecDeque::new());
+            let (mut sh, mut q, mut f) = (Shaper::default(), <[VecDeque<Vec<u8>>; 4]>::default(), VecDeque::new());
             let (mut seen, mut sent_real) = (Vec::new(), 0);
             for tick in 0..400 {
                 if searches.contains(&tick) {
@@ -563,6 +600,22 @@ mod tests {
     }
 
     #[test]
+    fn new_requests_go_before_resends_and_timing_follows_reply_time() {
+        let shape = Shape::from_counts(256, 5929).unwrap();
+        let (mut sh, mut q, mut f) = (Shaper::default(), <[VecDeque<Vec<u8>>; 4]>::default(), VecDeque::new());
+        q[3].push_back(b"resend".to_vec()); // a keyword resend queued first
+        q[1].push_back(b"new".to_vec());    // then a new keyword request
+        assert_eq!(sh.pick(Some(&shape), &mut q, &mut f), Pick::Real(b"new".to_vec()));
+        assert_eq!(sh.pick(Some(&shape), &mut q, &mut f), Pick::Real(b"resend".to_vec()));
+
+        let mut p = Probes::default();
+        assert_eq!(timing(&p), (RESEND, FAKE_WAIT), "defaults until replies are measured");
+        for _ in 0..20 { p.record(Some(40.0)); }
+        let (every, wait) = timing(&p);
+        assert_eq!((every.as_secs(), wait.as_secs()), (80, 120), "slow gateway: fewer resends, longer wait");
+    }
+
+    #[test]
     fn probes_warn_on_lost_or_slowed_replies() {
         let mut p = Probes::default();
         assert!(p.report().starts_with("warming up"));
@@ -570,6 +623,9 @@ mod tests {
         assert!(p.report().starts_with("ok"), "{}", p.report());
         for _ in 0..40 { p.record(None); } // replies stop coming back
         assert!(p.report().starts_with("warning"), "{}", p.report());
+        assert!(!p.stalled(), "some replies still in the window");
+        for _ in 0..20 { p.record(None); }
+        assert!(p.stalled(), "a whole window without a reply: reconnect");
         let mut slow = Probes::default();
         for _ in 0..60 { slow.record(Some(2.0)); }
         for _ in 0..40 { slow.record(Some(30.0)); } // replies held back

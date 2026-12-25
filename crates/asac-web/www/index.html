@@ -323,19 +323,20 @@ metadata</textarea>
     if (two) return twoServerSearch(q);
     const ver = await version();
     if (ver !== sess.version()) await update(ver);   // server re-crawled: deltas, else fresh tables
-    const out = [];
-    const nk = sess.start(q);
-    for (let i = 0; i < nk; i++) {
-      progress(i / (nk + 1));
-      const b = sess.kw_begin(i, noise()); await saveHints();
-      sess.kw_finish(await post("/kw/answer", b));
-    }
-    for (let j = 0, n = sess.plan_docs(seed()); j < n; j++) {
-      progress((nk + (j + 1) / (n + 1)) / (nk + 1));
-      const b = sess.doc_begin(j, noise()); await saveHints();
-      const r = sess.doc_finish(await post("/answer", b));
-      if (r) out.push(r);
-    }
+    // Two rounds: every keyword lookup in flight at once, then every document lookup (they need the keyword
+    // results). Hints are saved after all of a round's lookups begin and before any is sent, as before.
+    const nk = sess.start(q), nd = sess.fetches(), total = nk + nd;
+    let done = 0;
+    const tick = () => progress(++done / (total + 1));
+    const kb = Array.from({ length: nk }, (_, i) => sess.kw_begin(i, noise()));
+    await saveHints();
+    const ka = await Promise.all(kb.map(b => post("/kw/answer", b).then(a => (tick(), a))));
+    ka.forEach((a, i) => sess.kw_finish(i, a));
+    const n = sess.plan_docs(seed());
+    const db = Array.from({ length: n }, (_, j) => sess.doc_begin(j, noise()));
+    await saveHints();
+    const da = await Promise.all(db.map(b => post("/answer", b).then(a => (tick(), a))));
+    const out = da.map((a, j) => sess.doc_finish(j, a)).filter(r => r);
     await saveHints();
     return out;
   }

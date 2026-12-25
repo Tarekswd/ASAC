@@ -210,6 +210,15 @@ default.
   0% lost, median reply 2.6 s". Cost seen live: a 13-request search took 54 s in the app (each request waits for its
   slot in the cover cycle, at ~2-3.5 packets/s).
 
+- **Latency fixes (2026-12-25).** (a) The page sends each round's lookups at once (3 keyword, then the document
+  lookups) instead of one at a time; the session keeps one lookup per slot (`Lookup`), finishable in any order. (b) Live
+  on a gateway answering in ~40 s, fixed 15 s resends turned most traffic into resends that queued ahead of real
+  requests (searches failed with 504): new requests now go before resends, and resend / give-up times follow the
+  measured reply time (`timing`: 2x and 3x the median), the same rule for real and fake requests. (c) A proxy whose
+  probe window is entirely lost exits so the app reconnects it (sends kept succeeding while no reply arrived). In the
+  Windows app over Nym: searches in 12.9 s, 28.2 s and 37.8 s (one at a time before: 54 s), network check 0% lost,
+  median reply 6.3 s.
+
 Only once O1-O11 are resolved and an external cryptographer has reviewed this argument does any public
 "mathematically unable to profile you" claim become defensible.
 

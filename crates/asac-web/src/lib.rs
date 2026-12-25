@@ -39,7 +39,7 @@ pub struct KeywordSession {
     docs: ClientState,
     kw: ClientState,
     version: String,
-    pending: Option<Pending>,
+    pending: Vec<Option<Lookup>>,    // lookups in flight this phase, by slot (keyword slots, then document slots)
     terms: Vec<String>,              // this search's real terms (at most TERMS_PER_SEARCH)
     postings: Vec<Option<(Vec<u32>, usize)>>, // per real term: (doc ids, true doc count)
     plan: Vec<usize>,                // document indices to fetch this search, real ones first
@@ -51,14 +51,16 @@ pub struct KeywordSession {
     // request and spends no hint. Memory only, never exported (a saved cache would show past results to anyone
     // with the device); cleared when the corpus version changes.
     cache: std::collections::HashMap<(u8, usize), Vec<u8>>,
-    want: Option<(u8, usize)>, // the real lookup in flight
-    hit: Option<Vec<u8>>,      // its cached record, when served from the cache
 }
 
-// `None` query = a fake batch was sent because the hints for that record ran out (see `fake_indices`).
-enum Pending {
-    Kw(Option<PendingQuery>, Option<[u8; keyword::FP_LEN]>), // fingerprint None = dummy slot
-    Doc(Option<PendingQuery>, bool),                         // true = real result
+/// One lookup in flight. Several can be in flight at once (all keyword slots, then all document slots), so a search
+/// waits for two rounds of answers instead of thirteen.
+struct Lookup {
+    q: Option<PendingQuery>,              // the PIANO query (None: fake request, or served from the cache)
+    want: Option<(u8, usize)>,            // (table, record) of a real lookup
+    hit: Option<Vec<u8>>,                 // its cached record
+    fp: Option<[u8; keyword::FP_LEN]>,    // keyword fingerprint (keyword slots with a term)
+    real: bool,                           // document slots: a real result
 }
 
 /// Hints plus the table's per-record digests, built in one pass over a downloaded table.
@@ -93,7 +95,7 @@ impl KeywordSession {
     pub fn refresh_docs(&mut self, docs_wire: &[u8], secret: &[u8]) -> Result<(), String> {
         let b = stream_hints(docs_wire, fresh_key(secret)?)?;
         (self.docs, self.digests[0]) = (b.hints, b.digests);
-        self.pending = None;
+        self.pending.clear();
         self.searches[0] = 0;
         Ok(())
     }
@@ -102,7 +104,7 @@ impl KeywordSession {
     pub fn refresh_kw(&mut self, kw_wire: &[u8], secret: &[u8]) -> Result<(), String> {
         let b = stream_hints(kw_wire, fresh_key(secret)?)?;
         (self.kw, self.digests[1]) = (b.hints, b.digests);
-        self.pending = None;
+        self.pending.clear();
         self.searches[1] = 0;
         Ok(())
     }
@@ -192,7 +194,7 @@ impl KeywordSession {
             }
             digests[e.index] = asac_pir::wire::record_digest(&e.record, w);
         }
-        self.pending = None;
+        self.pending.clear();
         Ok(())
     }
 
@@ -221,10 +223,11 @@ impl KeywordSession {
     pub fn start(&mut self, query: &str) -> u32 {
         let mut t = keyword::terms(query);
         t.truncate(TERMS_PER_SEARCH);
-        self.postings.clear();
+        // Unknown until its lookup is finished: treated as a cut list (never an AND filter).
+        self.postings = vec![Some((Vec::new(), usize::MAX)); t.len()];
         self.plan.clear();
         self.real = 0;
-        self.pending = None;
+        self.pending.clear();
         self.terms = t;
         self.searches = self.searches.map(|n| n.saturating_add(1));
         TERMS_PER_SEARCH as u32
@@ -238,32 +241,30 @@ impl KeywordSession {
     /// lookups. A term whose bucket was already fetched this session is served from the session cache, also behind
     /// a fake request. (The same fake request covers a real lookup whose hints ran out.)
     pub fn kw_begin(&mut self, slot: u32, noise: &[u8]) -> Result<Vec<u8>, String> {
-        let Some(term) = self.terms.get(slot as usize) else {
-            self.pending = Some(Pending::Kw(None, None));
-            (self.want, self.hit) = (None, None);
+        let slot = slot as usize;
+        let Some(term) = self.terms.get(slot) else {
+            self.put(slot, Lookup { q: None, want: None, hit: None, fp: None, real: false });
             return batch(None, self.kw.sqrt_n(), noise);
         };
         let (bucket, fp) = keyword::locate(term, self.kw.sqrt_n().pow(2));
-        let (p, wire) = self.begin_real(1, bucket, noise)?;
-        self.pending = Some(Pending::Kw(p, Some(fp)));
+        let (mut lk, wire) = self.begin_real(1, bucket, noise)?;
+        lk.fp = Some(fp);
+        self.put(slot, lk);
         Ok(wire)
     }
 
-    /// Finish a keyword fetch with the server's `/kw/answer` reply.
-    pub fn kw_finish(&mut self, answer: &[u8]) -> Result<(), String> {
-        let Some(Pending::Kw(p, fp)) = self.pending.take() else {
-            return Err("no pending keyword fetch".to_string());
-        };
-        let Some(fp) = fp else { return Ok(()) }; // padding: a fake request, nothing to recover
+    /// Finish keyword slot `slot` with the server's `/kw/answer` reply. Slots may be finished in any order.
+    pub fn kw_finish(&mut self, slot: u32, answer: &[u8]) -> Result<(), String> {
+        let slot = slot as usize;
+        let lk = self.pending.get_mut(slot).and_then(Option::take).ok_or("no pending keyword fetch")?;
+        let Some(fp) = lk.fp else { return Ok(()) }; // padding: a fake request, nothing to recover
         // Checked against the download's digests (or taken from the session cache, checked when first fetched).
-        let bucket = self.finish_real(1, p, answer);
+        let bucket = self.finish_real(1, lk, answer);
         // Hints ran out (fake batch) or the answer was malformed or wrong (empty record): the term is unknown, so
         // treat it as a cut list, never used as an AND filter.
-        self.postings.push(if bucket.is_empty() {
-            Some((Vec::new(), usize::MAX))
-        } else {
-            keyword::find_with_len(&bucket, &fp)
-        });
+        if !bucket.is_empty() {
+            self.postings[slot] = keyword::find_with_len(&bucket, &fp);
+        }
         Ok(())
     }
 
@@ -278,6 +279,7 @@ impl KeywordSession {
             plan(&self.terms, &self.postings, self.docs.sqrt_n().pow(2), k, self.docs.sqrt_n() + 1, rnd);
         self.real = n_real;
         self.plan = real;
+        self.pending = (0..k).map(|_| None).collect();
         k as u32
     }
 
@@ -295,12 +297,12 @@ impl KeywordSession {
             .ok_or_else(|| "call plan_docs first".to_string())?;
         if j >= self.real {
             // Padding: a fake request that spends no hint (see `kw_begin`).
-            self.pending = Some(Pending::Doc(None, false));
-            (self.want, self.hit) = (None, None);
+            self.put(j, Lookup { q: None, want: None, hit: None, fp: None, real: false });
             return batch(None, self.docs.sqrt_n(), noise);
         }
-        let (p, wire) = self.begin_real(0, i, noise)?;
-        self.pending = Some(Pending::Doc(p, true));
+        let (mut lk, wire) = self.begin_real(0, i, noise)?;
+        lk.real = true;
+        self.put(j, lk);
         Ok(wire)
     }
 
@@ -308,14 +310,13 @@ impl KeywordSession {
     /// `score` is a BM25 relevance score computed here, on the device, from the full record and each term's true
     /// document count (which the private keyword lookups already returned), so ranking needs no extra request and
     /// reveals nothing; the page sorts by it.
-    pub fn doc_finish(&mut self, answer: &[u8]) -> Result<String, String> {
-        let Some(Pending::Doc(p, real)) = self.pending.take() else {
-            return Err("no pending document fetch".to_string());
-        };
-        if !real {
+    /// Slots may be finished in any order.
+    pub fn doc_finish(&mut self, j: u32, answer: &[u8]) -> Result<String, String> {
+        let lk = self.pending.get_mut(j as usize).and_then(Option::take).ok_or("no pending document fetch")?;
+        if !lk.real {
             return Ok(String::new()); // padding
         }
-        let rec = self.finish_real(0, p, answer);
+        let rec = self.finish_real(0, lk, answer);
         if rec.is_empty() {
             return Ok(String::new()); // hints ran out or the answer was wrong: this result is lost
         }
@@ -326,22 +327,29 @@ impl KeywordSession {
 impl KeywordSession {
     /// Start a real lookup of record `i` in table `t` (0 docs, 1 keywords): from the session cache behind a fake
     /// request when already recovered, else a PIANO query (a fake request if its hints ran out).
-    fn begin_real(&mut self, t: u8, i: usize, noise: &[u8]) -> Result<(Option<PendingQuery>, Vec<u8>), String> {
-        self.want = Some((t, i));
-        self.hit = self.cache.get(&(t, i)).cloned();
+    fn begin_real(&mut self, t: u8, i: usize, noise: &[u8]) -> Result<(Lookup, Vec<u8>), String> {
+        let hit = self.cache.get(&(t, i)).cloned();
         let state = if t == 0 { &mut self.docs } else { &mut self.kw };
-        let p = if self.hit.is_some() { None } else { query_begin(state, i) };
-        let wire = batch(p.as_ref(), state.sqrt_n(), noise)?;
-        Ok((p, wire))
+        let q = if hit.is_some() { None } else { query_begin(state, i) };
+        let wire = batch(q.as_ref(), state.sqrt_n(), noise)?;
+        Ok((Lookup { q, want: Some((t, i)), hit, fp: None, real: false }, wire))
+    }
+
+    /// Keep lookup `lk` in flight at slot `slot`.
+    fn put(&mut self, slot: usize, lk: Lookup) {
+        if self.pending.len() <= slot {
+            self.pending.resize_with(slot + 1, || None);
+        }
+        self.pending[slot] = Some(lk);
     }
 
     /// Finish the real lookup started by `begin_real`: the cached record, or the checked answer (cached if good).
-    fn finish_real(&mut self, t: usize, p: Option<PendingQuery>, answer: &[u8]) -> Vec<u8> {
-        let rec = match self.hit.take() {
+    fn finish_real(&mut self, t: usize, lk: Lookup, answer: &[u8]) -> Vec<u8> {
+        let rec = match lk.hit {
             Some(rec) => rec,
-            None => p.map(|p| self.finish_checked(t, p, answer)).unwrap_or_default(),
+            None => lk.q.map(|p| self.finish_checked(t, p, answer)).unwrap_or_default(),
         };
-        if let (Some(key), false) = (self.want.take(), rec.is_empty()) {
+        if let (Some(key), false) = (lk.want, rec.is_empty()) {
             self.cache.insert(key, rec.clone());
         }
         rec
@@ -366,7 +374,7 @@ impl KeywordSession {
             docs,
             kw,
             version,
-            pending: None,
+            pending: Vec::new(),
             postings: Vec::new(),
             plan: Vec::new(),
             real: 0,
@@ -375,8 +383,6 @@ impl KeywordSession {
             digests: [Vec::new(), Vec::new()],
             rejected: 0,
             cache: Default::default(),
-            want: None,
-            hit: None,
         }
     }
 }
@@ -721,14 +727,14 @@ mod tests {
         for slot in 0..sess.start(q) {
             let b = sess.kw_begin(slot, &NOISE)?; // the page passes crypto randomness
             let ans = Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap());
-            sess.kw_finish(&ans)?;
+            sess.kw_finish(slot, &ans)?;
             sent += 1;
         }
         let mut out = Vec::new();
         for j in 0..sess.plan_docs(3) {
             let b = sess.doc_begin(j, &NOISE)?;
             let ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
-            let r = sess.doc_finish(&ans)?;
+            let r = sess.doc_finish(j, &ans)?;
             if !r.is_empty() {
                 out.push(r);
             }
@@ -832,6 +838,33 @@ mod tests {
         assert_eq!((sess.rejected_answers(), sess.version()), (0, v2));
     }
 
+    // All lookups of a phase in flight at once, answered in reverse order: the same results as one at a time.
+    #[test]
+    fn lookups_can_be_in_flight_together_and_finish_in_any_order() {
+        let mut docs = table(&["Tor History\thttps://tp\tonion routing", "Pie\thttps://p\tbutter onion"]);
+        docs.resize(256, Vec::new());
+        let kw = keyword::table_from_records(&docs);
+        let (ddb, kdb) = (SingleServerDb::from_records(&docs), SingleServerDb::from_records(&kw));
+        let mut sess = KeywordSession::new(&encode_records(&docs), &encode_records(&kw), &[4u8; 64], String::new()).unwrap();
+        let n = sess.start("onion routing");
+        let batches: Vec<Vec<u8>> = (0..n).map(|i| sess.kw_begin(i, &NOISE).unwrap()).collect();
+        for i in (0..n).rev() {
+            let ans = Server::new(&kdb).answer(&decode_indices(&batches[i as usize], kw.len()).unwrap());
+            sess.kw_finish(i, &ans).unwrap();
+        }
+        let k = sess.plan_docs(2);
+        let batches: Vec<Vec<u8>> = (0..k).map(|j| sess.doc_begin(j, &NOISE).unwrap()).collect();
+        let mut hits = Vec::new();
+        for j in (0..k).rev() {
+            let ans = Server::new(&ddb).answer(&decode_indices(&batches[j as usize], docs.len()).unwrap());
+            let r = sess.doc_finish(j, &ans).unwrap();
+            if !r.is_empty() { hits.push(r); }
+        }
+        assert_eq!(hits.len(), 1, "AND of both terms: {hits:?}");
+        assert!(hits[0].starts_with("Tor History\t"));
+        assert!(sess.kw_finish(0, &[]).is_err(), "a slot finishes once");
+    }
+
     #[test]
     fn padding_and_repeats_spend_no_hints() {
         let mut docs = table(&["Tor\thttps://t\tonion", "Pie\thttps://p\tbutter"]);
@@ -901,14 +934,14 @@ mod tests {
         let kdb = SingleServerDb::from_records(&kw);
         for slot in 0..sess.start("onion") {
             let b = sess.kw_begin(slot, &NOISE).unwrap();
-            sess.kw_finish(&Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap())).unwrap();
+            sess.kw_finish(slot, &Server::new(&kdb).answer(&decode_indices(&b, kw.len()).unwrap())).unwrap();
         }
         let mut shown = 0;
         for j in 0..sess.plan_docs(1) {
             let b = sess.doc_begin(j, &NOISE).unwrap();
             let mut ans = Server::new(&ddb).answer(&decode_indices(&b, docs.len()).unwrap());
             ans[0] ^= 1;
-            shown += usize::from(!sess.doc_finish(&ans).unwrap().is_empty());
+            shown += usize::from(!sess.doc_finish(j, &ans).unwrap().is_empty());
         }
         assert_eq!(shown, 0, "a wrong record is never shown");
         // Only real lookups recover a record to check ("onion" matches one document); padding is fake.
